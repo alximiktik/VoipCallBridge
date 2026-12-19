@@ -1,0 +1,345 @@
+package com.custom.voipbridge.watch
+
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.bluetooth.BluetoothManager
+import android.bluetooth.BluetoothServerSocket
+import android.bluetooth.BluetoothSocket
+import android.content.Context
+import android.content.Intent
+import android.os.IBinder
+import android.os.PowerManager
+import android.provider.Settings
+import android.util.Log
+import org.json.JSONObject
+import java.io.BufferedReader
+import java.io.IOException
+import java.io.InputStreamReader
+import java.util.UUID
+import java.util.concurrent.Executors
+
+class CallReceiverService : Service() {
+
+    companion object {
+        const val TAG = "VoipBridgeWatch"
+        const val SERVICE_NAME = "VoipCallBridge"
+        val SERVICE_UUID: UUID = UUID.fromString("6f1c9a20-4b3e-4e7f-9b2a-8d1e3c5a7b91")
+
+        const val CHANNEL_BG = "voip_bridge_bg"
+        const val CHANNEL_CALL = "voip_bridge_call"
+        const val NOTIF_BG_ID = 1001
+        const val NOTIF_CALL_ID = 1002
+
+        const val EXTRA_CALL_ID = "extra_call_id"
+        const val EXTRA_APP = "extra_app"
+        const val EXTRA_CALLER = "extra_caller"
+        const val LOCAL_TEST_ID = "local-test"
+
+        private val socketLock = Any()
+        private val writeExecutor = Executors.newSingleThreadExecutor()
+
+        @Volatile
+        private var activeSocket: BluetoothSocket? = null
+
+        @Volatile
+        var activeCallId: String? = null
+
+        @Volatile
+        var isRunning: Boolean = false
+
+        @Volatile
+        var onCallEnded: ((String) -> Unit)? = null
+
+        fun start(context: Context) {
+            try {
+                val intent = Intent(context, CallReceiverService::class.java)
+                context.startForegroundService(intent)
+            } catch (e: Exception) {
+                Log.e(TAG, "Cannot start service: ${e.message}")
+            }
+        }
+
+        fun isCallActive(callId: String): Boolean =
+            callId == LOCAL_TEST_ID || (callId.isNotEmpty() && activeCallId == callId)
+
+        fun sendAction(cmd: String, callId: String) {
+            if (callId == LOCAL_TEST_ID) return
+            writeExecutor.execute {
+                val socket = synchronized(socketLock) { activeSocket }
+                if (socket == null || !socket.isConnected) return@execute
+                try {
+                    val payload = JSONObject()
+                        .put("cmd", cmd)
+                        .put("id", callId)
+                        .toString() + "\n"
+                    socket.outputStream.write(payload.toByteArray(Charsets.UTF_8))
+                    socket.outputStream.flush()
+                    Log.d(TAG, "Sent -> $cmd ($callId)")
+                } catch (e: IOException) {
+                    Log.e(TAG, "Send failed: ${e.message}")
+                } finally {
+                    closeSocket(socket)
+                }
+            }
+        }
+
+        private fun closeSocket(target: BluetoothSocket?) {
+            synchronized(socketLock) {
+                if (target != null && activeSocket === target) {
+                    activeSocket = null
+                    activeCallId = null
+                }
+                try {
+                    target?.close()
+                } catch (_: IOException) {
+                }
+            }
+        }
+    }
+
+    @Volatile
+    private var serverSocket: BluetoothServerSocket? = null
+
+    @Volatile
+    private var serverThread: Thread? = null
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onCreate() {
+        super.onCreate()
+        isRunning = true
+        createChannels()
+        startForeground(NOTIF_BG_ID, buildBgNotification())
+        startServerLoop()
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (serverThread?.isAlive != true) {
+            startServerLoop()
+        }
+        return START_STICKY
+    }
+
+    override fun onDestroy() {
+        isRunning = false
+        try {
+            serverSocket?.close()
+        } catch (_: IOException) {
+        }
+        synchronized(socketLock) {
+            try {
+                activeSocket?.close()
+            } catch (_: IOException) {
+            }
+            activeSocket = null
+            activeCallId = null
+        }
+        super.onDestroy()
+    }
+
+    private fun createChannels() {
+        val nm = getSystemService(NotificationManager::class.java) ?: return
+        if (nm.getNotificationChannel(CHANNEL_BG) == null) {
+            nm.createNotificationChannel(
+                NotificationChannel(
+                    CHANNEL_BG,
+                    "VoIP Bridge Service",
+                    NotificationManager.IMPORTANCE_MIN
+                ).apply {
+                    setShowBadge(false)
+                    enableVibration(false)
+                }
+            )
+        }
+        if (nm.getNotificationChannel(CHANNEL_CALL) == null) {
+            nm.createNotificationChannel(
+                NotificationChannel(
+                    CHANNEL_CALL,
+                    "Incoming VoIP Calls",
+                    NotificationManager.IMPORTANCE_HIGH
+                ).apply {
+                    setShowBadge(false)
+                    enableVibration(false)
+                }
+            )
+        }
+    }
+
+    private fun buildBgNotification(): Notification {
+        val openApp = PendingIntent.getActivity(
+            this,
+            0,
+            Intent(this, MainActivity::class.java),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        return Notification.Builder(this, CHANNEL_BG)
+            .setSmallIcon(android.R.drawable.stat_sys_phone_call)
+            .setContentTitle("VoIP Bridge active")
+            .setContentText("Waiting for phone calls")
+            .setContentIntent(openApp)
+            .setOngoing(true)
+            .build()
+    }
+
+    @Synchronized
+    private fun startServerLoop() {
+        if (serverThread?.isAlive == true) return
+        serverThread = Thread {
+            val btManager = getSystemService(BluetoothManager::class.java)
+            val adapter = btManager?.adapter
+
+            while (isRunning) {
+                if (adapter == null || !adapter.isEnabled) {
+                    try {
+                        Thread.sleep(5_000L)
+                    } catch (_: InterruptedException) {
+                        break
+                    }
+                    continue
+                }
+
+                try {
+                    val ss = adapter.listenUsingRfcommWithServiceRecord(SERVICE_NAME, SERVICE_UUID)
+                    serverSocket = ss
+                    Log.d(TAG, "RFCOMM server listening")
+
+                    while (isRunning) {
+                        val socket = ss.accept()
+                        Log.d(TAG, "Client connected: ${socket.remoteDevice?.address}")
+                        Thread { handleClient(socket) }.start()
+                    }
+                } catch (e: IOException) {
+                    Log.w(TAG, "Server socket error: ${e.message}")
+                    try {
+                        serverSocket?.close()
+                    } catch (_: IOException) {
+                    }
+                    serverSocket = null
+                    if (isRunning) {
+                        try {
+                            Thread.sleep(3_000L)
+                        } catch (_: InterruptedException) {
+                            break
+                        }
+                    }
+                }
+            }
+        }.apply {
+            name = "RfcommServerThread"
+            isDaemon = true
+            start()
+        }
+    }
+
+    private fun handleClient(socket: BluetoothSocket) {
+        var handledCallId: String? = null
+        try {
+            val reader = BufferedReader(InputStreamReader(socket.inputStream, Charsets.UTF_8))
+            while (isRunning) {
+                val line = reader.readLine() ?: break
+                if (line.isBlank()) continue
+                Log.d(TAG, "Recv <- $line")
+                val json = JSONObject(line)
+                when (json.optString("cmd")) {
+                    "ring" -> {
+                        val id = json.optString("id", System.currentTimeMillis().toString())
+                        val app = json.optString("app", "VoIP")
+                        val caller = json.optString("caller", "Incoming call")
+                        handledCallId = id
+
+                        synchronized(socketLock) {
+                            if (activeSocket !== socket) {
+                                try {
+                                    activeSocket?.close()
+                                } catch (_: IOException) {
+                                }
+                            }
+                            activeSocket = socket
+                            activeCallId = id
+                        }
+                        wakeAndShowCall(id, app, caller)
+                    }
+
+                    "end" -> {
+                        val id = json.optString("id")
+                        dismissCallUi(id)
+                        break
+                    }
+
+                    "ping" -> {
+                        val pong = JSONObject().put("cmd", "pong").toString() + "\n"
+                        socket.outputStream.write(pong.toByteArray(Charsets.UTF_8))
+                        socket.outputStream.flush()
+                    }
+                }
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "Client loop ended: ${e.message}")
+        } finally {
+            val wasActive = synchronized(socketLock) { activeSocket === socket }
+            closeSocket(socket)
+            if (wasActive && handledCallId != null) {
+                dismissCallUi(handledCallId)
+            }
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun wakeAndShowCall(callId: String, app: String, caller: String) {
+        val pm = getSystemService(PowerManager::class.java)
+        try {
+            pm?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "$TAG:cpu")
+                ?.acquire(10_000L)
+            pm?.newWakeLock(
+                PowerManager.SCREEN_BRIGHT_WAKE_LOCK or PowerManager.ACQUIRE_CAUSES_WAKEUP,
+                "$TAG:screen"
+            )?.acquire(5_000L)
+        } catch (e: Exception) {
+            Log.w(TAG, "WakeLock skipped: ${e.message}")
+        }
+
+        val callIntent = Intent(this, IncomingCallActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or
+                Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                Intent.FLAG_ACTIVITY_CLEAR_TOP
+            putExtra(EXTRA_CALL_ID, callId)
+            putExtra(EXTRA_APP, app)
+            putExtra(EXTRA_CALLER, caller)
+        }
+
+        val fullScreenPi = PendingIntent.getActivity(
+            this,
+            NOTIF_CALL_ID,
+            callIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
+        val nm = getSystemService(NotificationManager::class.java)
+        val notif = Notification.Builder(this, CHANNEL_CALL)
+            .setSmallIcon(android.R.drawable.sym_call_incoming)
+            .setContentTitle("CALL: $app")
+            .setContentText(caller)
+            .setCategory(Notification.CATEGORY_CALL)
+            .setOngoing(true)
+            .setAutoCancel(true)
+            .setFullScreenIntent(fullScreenPi, true)
+            .build()
+        nm?.notify(NOTIF_CALL_ID, notif)
+
+        if (Settings.canDrawOverlays(this)) {
+            try {
+                startActivity(callIntent)
+            } catch (e: Exception) {
+                Log.w(TAG, "Direct startActivity failed: ${e.message}")
+            }
+        }
+    }
+
+    private fun dismissCallUi(callId: String) {
+        getSystemService(NotificationManager::class.java)?.cancel(NOTIF_CALL_ID)
+        onCallEnded?.invoke(callId)
+    }
+}

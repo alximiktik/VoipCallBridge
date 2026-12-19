@@ -1,0 +1,31 @@
+# Local configuration and keys
+local.properties
+*.jks
+*.keystore
+keystore.properties
+
+# Gradle & build outputs
+.gradle/
+build/
+watch/build/
+phone/build/
+captures/
+.cxx/
+.externalNativeBuild/
+
+# Binaries
+*.apk
+*.aab
+*.ap_
+*.dex
+
+# IDE files
+.idea/
+*.iml
+*.ipr
+*.iws
+
+# OS files
+Thumbs.db
+Desktop.ini
+.DS_Store
