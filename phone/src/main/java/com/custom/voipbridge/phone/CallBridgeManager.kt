@@ -6,10 +6,19 @@ import android.app.PendingIntent
 import android.bluetooth.BluetoothManager
 import android.bluetooth.BluetoothSocket
 import android.content.Context
+import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.PixelFormat
+import android.media.AudioManager
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.os.PowerManager
+import android.provider.Settings
 import android.util.Log
+import android.view.Gravity
+import android.view.View
+import android.view.WindowManager
 import org.json.JSONObject
 import java.io.BufferedReader
 import java.io.IOException
@@ -20,6 +29,7 @@ import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 
 object CallBridgeManager {
 
@@ -28,21 +38,40 @@ object CallBridgeManager {
     const val KEY_WATCH_MAC = "watch_mac"
     val SERVICE_UUID: UUID = UUID.fromString("6f1c9a20-4b3e-4e7f-9b2a-8d1e3c5a7b91")
 
+    private const val ACTION_DEBOUNCE_MS = 8_000L
+    private const val RING_DEBOUNCE_MS = 25_000L
+    private const val TRAMPOLINE_TIMEOUT_MS = 500L
+    private const val MAX_LOG_LINES = 60
+
     data class ActiveCall(
         val sbnKey: String,
+        val pkgName: String,
         val callId: String,
         val appLabel: String,
         val caller: String,
         @Volatile var answerIntent: PendingIntent?,
         @Volatile var declineIntent: PendingIntent?,
         @Volatile var lastNotifiedAt: Long = 0L,
+        @Volatile var actionSentAt: Long = 0L,
+        @Volatile var ended: Boolean = false,
         val isTest: Boolean = false
+    )
+
+    data class PendingActionRequest(
+        val id: String,
+        val pi: PendingIntent,
+        val label: String,
+        val kind: String,
+        val dispatched: AtomicBoolean = AtomicBoolean(false)
     )
 
     private val callsByKey = ConcurrentHashMap<String, ActiveCall>()
     private val callsById = ConcurrentHashMap<String, ActiveCall>()
+    private val pendingActions = ConcurrentHashMap<String, PendingActionRequest>()
+
     private val connectExecutor = Executors.newSingleThreadExecutor()
     private val writeExecutor = Executors.newSingleThreadExecutor()
+    private val mainHandler = Handler(Looper.getMainLooper())
     private val socketLock = Any()
 
     @Volatile
@@ -65,7 +94,7 @@ object CallBridgeManager {
         Log.d(TAG, line)
         val snapshot = synchronized(logLines) {
             logLines.addFirst(line)
-            while (logLines.size > 50) logLines.removeLast()
+            while (logLines.size > MAX_LOG_LINES) logLines.removeLast()
             logLines.joinToString("\n")
         }
         onLogUpdated?.invoke(snapshot)
@@ -88,9 +117,51 @@ object CallBridgeManager {
         log("Часы сохранены: $mac")
     }
 
+    private fun describePiShort(pi: PendingIntent?): String {
+        if (pi == null) return "none"
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            when {
+                pi.isActivity -> "act"
+                pi.isService -> "svc"
+                pi.isBroadcast -> "br"
+                else -> "pi"
+            }
+        } else {
+            "pi"
+        }
+    }
+
+    private fun describePiFull(pi: PendingIntent): String {
+        val pkg = try {
+            pi.creatorPackage ?: "?"
+        } catch (_: Exception) {
+            "?"
+        }
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            "act=${pi.isActivity} br=${pi.isBroadcast} svc=${pi.isService} pkg=$pkg"
+        } else {
+            "legacy pkg=$pkg"
+        }
+    }
+
+    private fun audioModeName(ctx: Context): String {
+        return try {
+            when (ctx.getSystemService(AudioManager::class.java)?.mode) {
+                AudioManager.MODE_IN_COMMUNICATION -> "IN_COMM"
+                AudioManager.MODE_IN_CALL -> "IN_CALL"
+                AudioManager.MODE_RINGTONE -> "RINGTONE"
+                AudioManager.MODE_NORMAL -> "NORMAL"
+                else -> "OTHER"
+            }
+        } catch (_: Exception) {
+            "?"
+        }
+    }
+
     fun handleIncomingCall(
         context: Context,
         sbnKey: String,
+        pkgName: String,
         appLabel: String,
         caller: String,
         answerPi: PendingIntent?,
@@ -100,10 +171,20 @@ object CallBridgeManager {
         val now = System.currentTimeMillis()
         val existing = callsByKey[sbnKey]
         if (existing != null) {
-            existing.answerIntent = answerPi ?: existing.answerIntent
-            existing.declineIntent = declinePi ?: existing.declineIntent
-            if (now - existing.lastNotifiedAt < 25_000L) return
+            if (answerPi != null) existing.answerIntent = answerPi
+            if (declinePi != null) existing.declineIntent = declinePi
+            val debounce = if (existing.actionSentAt > 0L) ACTION_DEBOUNCE_MS else RING_DEBOUNCE_MS
+            val lastRef = if (existing.actionSentAt > 0L) existing.actionSentAt else existing.lastNotifiedAt
+            if (now - lastRef < debounce) return
+
+            // Повторный звонок на том же sbnKey после таймаута
+            existing.actionSentAt = 0L
+            existing.ended = false
             existing.lastNotifiedAt = now
+            log(
+                "RING(upd): $appLabel — $caller " +
+                    "(ans=${describePiShort(existing.answerIntent)}, dec=${describePiShort(existing.declineIntent)})"
+            )
             connectAndRing(context.applicationContext, existing)
             return
         }
@@ -111,6 +192,7 @@ object CallBridgeManager {
         val callId = UUID.randomUUID().toString()
         val call = ActiveCall(
             sbnKey = sbnKey,
+            pkgName = pkgName,
             callId = callId,
             appLabel = appLabel,
             caller = caller,
@@ -121,12 +203,16 @@ object CallBridgeManager {
         )
         callsByKey[sbnKey] = call
         callsById[callId] = call
-        log("RING: $appLabel — $caller (ans=${answerPi != null}, dec=${declinePi != null})")
+        log(
+            "RING: $appLabel — $caller " +
+                "(ans=${describePiShort(answerPi)}, dec=${describePiShort(declinePi)})"
+        )
         connectAndRing(context.applicationContext, call)
     }
 
     fun endCallByKey(sbnKey: String) {
         val call = callsByKey.remove(sbnKey) ?: return
+        call.ended = true
         callsById.remove(call.callId)
         log("END: ${call.appLabel}")
         sendEndAndClose(call.callId)
@@ -151,7 +237,7 @@ object CallBridgeManager {
         connectExecutor.execute {
             val pm = appCtx.getSystemService(PowerManager::class.java)
             val wl = pm?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "$TAG:ring")
-            wl?.acquire(15_000L)
+            wl?.acquire(20_000L)
             try {
                 val adapter = appCtx.getSystemService(BluetoothManager::class.java)?.adapter
                 if (adapter == null || !adapter.isEnabled) {
@@ -187,7 +273,6 @@ object CallBridgeManager {
                     return@execute
                 }
 
-                // Вызов мог завершиться прямо во время подключения по Bluetooth
                 if (!callsById.containsKey(call.callId)) {
                     closeSocket(socket)
                     return@execute
@@ -240,18 +325,24 @@ object CallBridgeManager {
                     "answer" -> {
                         log("Часы -> ANSWER (${target.appLabel})")
                         if (!target.isTest) {
-                            triggerPendingIntent(appCtx, target.answerIntent)
+                            target.actionSentAt = System.currentTimeMillis()
+                            target.lastNotifiedAt = target.actionSentAt
+                            handleCallAction(appCtx, target, isAnswer = true)
+                        } else {
+                            cleanupCall(target)
                         }
-                        cleanupCall(target)
                         break
                     }
 
                     "decline" -> {
                         log("Часы -> DECLINE (${target.appLabel})")
                         if (!target.isTest) {
-                            triggerPendingIntent(appCtx, target.declineIntent)
+                            target.actionSentAt = System.currentTimeMillis()
+                            target.lastNotifiedAt = target.actionSentAt
+                            handleCallAction(appCtx, target, isAnswer = false)
+                        } else {
+                            cleanupCall(target)
                         }
-                        cleanupCall(target)
                         break
                     }
                 }
@@ -263,25 +354,216 @@ object CallBridgeManager {
         }
     }
 
-    private fun triggerPendingIntent(context: Context, pi: PendingIntent?) {
+    private fun handleCallAction(appCtx: Context, call: ActiveCall, isAnswer: Boolean) {
+        val pm = appCtx.getSystemService(PowerManager::class.java)
+        val wl = pm?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "$TAG:action")
+        wl?.acquire(5_000L)
+
+        val actionName = if (isAnswer) "ANSWER" else "DECLINE"
+        val label = "${call.appLabel} $actionName"
+
+        // Сначала пробуем вытащить свежие PI из activeNotifications для любого мессенджера
+        val freshResult = VoipListenerService.fetchFreshActions(call.sbnKey, call.pkgName)
+        val cachedPi = if (isAnswer) call.answerIntent else call.declineIntent
+        val freshPi = if (isAnswer) freshResult.answerPi else freshResult.declinePi
+        val pi = freshPi ?: cachedPi
+        val isFresh = freshPi != null
+
         if (pi == null) {
-            log("PendingIntent отсутствует")
+            log("$label: PI отсутствует (fresh=false, ${freshResult.debugInfo})")
             return
         }
-        try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-                val options = ActivityOptions.makeBasic()
-                    .setPendingIntentBackgroundActivityStartMode(
-                        ActivityOptions.MODE_BACKGROUND_ACTIVITY_START_ALLOWED
-                    )
-                    .toBundle()
-                pi.send(context, 0, null, null, null, null, options)
-            } else {
-                pi.send()
+
+        val kind = describePiFull(pi)
+        val overlayOk = Settings.canDrawOverlays(appCtx)
+        val isAct = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && pi.isActivity
+        log("$label: fresh=$isFresh overlay=$overlayOk ($kind)")
+
+        if (isAct) {
+            launchViaTrampoline(appCtx, pi, label, kind, overlayOk)
+        } else {
+            // broadcast / service (обычно DECLINE) отправляем напрямую без ActivityOptions
+            sendPendingIntentDirect(appCtx, pi, label, "PI прямой", kind)
+        }
+
+        // Проверяем реальное состояние через 1.5 сек (по конкретному call.callId и AudioManager.mode)
+        mainHandler.postDelayed({
+            val mode = audioModeName(appCtx)
+            val closed = call.ended || !callsById.containsKey(call.callId)
+            val stateText = when {
+                mode == "IN_COMM" || mode == "IN_CALL" -> "разговор активен ($mode)"
+                closed -> "уведомление закрыто (mode=$mode)"
+                else -> "вызов ещё активен (mode=$mode)"
             }
-            log("Действие выполнено")
+            log("$label +1.5s: $stateText")
+        }, 1_500L)
+    }
+
+    private fun launchViaTrampoline(
+        appCtx: Context,
+        pi: PendingIntent,
+        label: String,
+        kind: String,
+        overlayOk: Boolean
+    ) {
+        val reqId = UUID.randomUUID().toString()
+        val req = PendingActionRequest(
+            id = reqId,
+            pi = pi,
+            label = label,
+            kind = kind
+        )
+        pendingActions[reqId] = req
+
+        val trampolineIntent = Intent(appCtx, TrampolineActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or
+                Intent.FLAG_ACTIVITY_CLEAR_TOP or
+                Intent.FLAG_ACTIVITY_NO_ANIMATION
+            putExtra(TrampolineActivity.EXTRA_REQ_ID, reqId)
+        }
+
+        try {
+            appCtx.startActivity(trampolineIntent)
+            log("$label: Trampoline запущен")
         } catch (e: Exception) {
-            log("Ошибка PendingIntent: ${e.javaClass.simpleName}: ${e.message}")
+            log("$label: старт Trampoline не удался (${e.javaClass.simpleName}: ${e.message})")
+            if (req.dispatched.compareAndSet(false, true)) {
+                pendingActions.remove(reqId)
+                fallbackSendWithOverlay(appCtx, pi, label, kind, overlayOk)
+            }
+            return
+        }
+
+        // Сторож: если OxygenOS тихо подавила старт TrampolineActivity (при смахнутой задаче)
+        mainHandler.postDelayed({
+            val pending = pendingActions.remove(reqId) ?: return@postDelayed
+            if (pending.dispatched.compareAndSet(false, true)) {
+                log("$label: Trampoline не дошёл до onResume за ${TRAMPOLINE_TIMEOUT_MS}мс -> резервный запуск")
+                fallbackSendWithOverlay(appCtx, pending.pi, pending.label, pending.kind, Settings.canDrawOverlays(appCtx))
+            }
+        }, TRAMPOLINE_TIMEOUT_MS)
+    }
+
+    fun executeTrampolineAction(activityContext: Context, reqId: String) {
+        val req = pendingActions.remove(reqId)
+        if (req == null) {
+            log("Trampoline: запрос $reqId уже обработан")
+            return
+        }
+        if (!req.dispatched.compareAndSet(false, true)) return
+        sendPendingIntentDirect(
+            context = activityContext,
+            pi = req.pi,
+            label = req.label,
+            origin = "Trampoline",
+            kind = req.kind
+        )
+    }
+
+    private fun fallbackSendWithOverlay(
+        appCtx: Context,
+        pi: PendingIntent,
+        label: String,
+        kind: String,
+        overlayOk: Boolean
+    ) {
+        if (!overlayOk) {
+            sendPendingIntentDirect(appCtx, pi, label, "PI прямой (нет overlay)", kind)
+            return
+        }
+
+        val wm = appCtx.getSystemService(WindowManager::class.java)
+        if (wm == null) {
+            sendPendingIntentDirect(appCtx, pi, label, "PI прямой", kind)
+            return
+        }
+
+        // Невидимое окно 1x1 переводит realCallingUidHasNonAppVisibleWindow в true на время pi.send()
+        val anchor = View(appCtx)
+        val params = WindowManager.LayoutParams(
+            1,
+            1,
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+            PixelFormat.TRANSLUCENT
+        ).apply {
+            gravity = Gravity.TOP or Gravity.START
+            x = 0
+            y = 0
+        }
+
+        val added = try {
+            wm.addView(anchor, params)
+            true
+        } catch (e: Exception) {
+            log("$label: overlay anchor ошибка (${e.javaClass.simpleName})")
+            false
+        }
+
+        val runSend = {
+            sendPendingIntentDirect(
+                context = appCtx,
+                pi = pi,
+                label = label,
+                origin = if (added) "OverlayAnchor" else "PI прямой",
+                kind = kind
+            )
+            if (added) {
+                mainHandler.postDelayed({
+                    try {
+                        wm.removeViewImmediate(anchor)
+                    } catch (_: Exception) {
+                    }
+                }, 1_200L)
+            }
+        }
+
+        if (added) {
+            mainHandler.postDelayed({ runSend() }, 60L)
+        } else {
+            runSend()
+        }
+    }
+
+    private fun sendPendingIntentDirect(
+        context: Context,
+        pi: PendingIntent,
+        label: String,
+        origin: String,
+        kind: String
+    ) {
+        val onFinished = PendingIntent.OnFinished { _, _, resultCode, _, _ ->
+            log("$label onSendFinished ($kind): code=$resultCode")
+        }
+        val isAct = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && pi.isActivity
+        val options = if (
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE &&
+            isAct
+        ) {
+            ActivityOptions.makeBasic()
+                .setPendingIntentBackgroundActivityStartMode(
+                    ActivityOptions.MODE_BACKGROUND_ACTIVITY_START_ALLOWED
+                )
+                .toBundle()
+        } else {
+            null
+        }
+
+        try {
+            pi.send(context, 0, null, onFinished, mainHandler, null, options)
+            log("$label $origin -> pi.send OK ($kind)")
+        } catch (e: Exception) {
+            log("$label $origin ошибка (${e.javaClass.simpleName}: ${e.message})")
+            if (options != null) {
+                try {
+                    pi.send(context, 0, null, onFinished, mainHandler)
+                    log("$label $origin повтор без options OK")
+                } catch (e2: Exception) {
+                    log("$label $origin ошибка повтора (${e2.javaClass.simpleName}: ${e2.message})")
+                }
+            }
         }
     }
 
@@ -305,6 +587,7 @@ object CallBridgeManager {
     }
 
     private fun cleanupCall(call: ActiveCall) {
+        call.ended = true
         callsByKey.remove(call.sbnKey)
         callsById.remove(call.callId)
     }

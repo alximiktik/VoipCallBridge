@@ -4,6 +4,7 @@ import android.app.Notification
 import android.app.PendingIntent
 import android.app.Person
 import android.content.ComponentName
+import android.content.Intent
 import android.os.Build
 import android.os.Bundle
 import android.os.Parcelable
@@ -12,33 +13,144 @@ import android.service.notification.StatusBarNotification
 
 class VoipListenerService : NotificationListenerService() {
 
-    private val knownPackages = mapOf(
-        "com.whatsapp" to "WhatsApp",
-        "com.whatsapp.w4b" to "WA Business",
-        "com.microsoft.teams" to "Teams",
-        "com.radolyn.ayugram" to "AyuGram",
-        "org.telegram.messenger" to "Telegram",
-        "org.telegram.messenger.web" to "Telegram",
-        "org.telegram.plus" to "Telegram"
+    data class FreshActionsResult(
+        val answerPi: PendingIntent?,
+        val declinePi: PendingIntent?,
+        val debugInfo: String
     )
 
-    private val answerWords = listOf(
-        "answer", "accept", "ответить", "принять", "պատասխանել"
-    )
-    private val declineWords = listOf(
-        "decline", "reject", "dismiss", "hang up", "end",
-        "отклонить", "сбросить", "завершить", "մերժել", "անջատել"
-    )
+    companion object {
+        @Volatile
+        private var instance: VoipListenerService? = null
+
+        private val knownPackages = mapOf(
+            "com.whatsapp" to "WhatsApp",
+            "com.whatsapp.w4b" to "WhatsApp Business",
+            "com.microsoft.teams" to "Teams",
+            "com.radolyn.ayugram" to "AyuGram",
+            "org.telegram.messenger" to "Telegram",
+            "org.telegram.messenger.web" to "Telegram",
+            "org.thunderdog.challegram" to "Telegram X",
+            "com.instagram.android" to "Instagram",
+            "com.facebook.orca" to "Messenger",
+            "com.viber.voip" to "Viber"
+        )
+
+        private val answerWords = listOf(
+            "answer", "accept", "ответить", "принять", "պատասխանել"
+        )
+
+        private val declineWords = listOf(
+            "decline", "reject", "dismiss", "hang up", "end",
+            "отклонить", "сбросить", "завершить", "մերժել", "անջատել"
+        )
+
+        fun fetchFreshActions(sbnKey: String, pkgName: String): FreshActionsResult {
+            val svc = instance ?: return FreshActionsResult(null, null, "listener=null")
+            val active = try {
+                svc.activeNotifications ?: emptyArray()
+            } catch (e: Exception) {
+                return FreshActionsResult(null, null, "activeNotifErr=${e.javaClass.simpleName}")
+            }
+
+            // 1. Точное совпадение по sbn.key
+            val exact = active.firstOrNull { it.key == sbnKey }
+            if (exact != null) {
+                val (ans, dec) = extractActionsStatic(exact.notification, exact.notification.extras)
+                if (ans != null || dec != null) {
+                    return FreshActionsResult(ans, dec, "src=exact")
+                }
+            }
+
+            // 2. Поиск среди других уведомлений того же пакета (например, дочернее рядом с GROUP_SUMMARY)
+            val samePkg = active.filter { it.packageName == pkgName }
+            for (sbn in samePkg) {
+                val n = sbn.notification
+                val extras = n.extras ?: continue
+                val isMissed = n.category == "missed_call"
+                if (isMissed) continue
+                val isCall = n.category == Notification.CATEGORY_CALL ||
+                    extras.getString(Notification.EXTRA_TEMPLATE) ==
+                    "android.app.Notification\$CallStyle"
+                if (!isCall && (n.actions?.size ?: 0) < 2) continue
+                val (ans, dec) = extractActionsStatic(n, extras)
+                if (ans != null || dec != null) {
+                    return FreshActionsResult(ans, dec, "src=pkg id=${sbn.id}")
+                }
+            }
+
+            // Диагностика, если ни одно уведомление не отдало PendingIntent
+            val info = if (samePkg.isEmpty()) {
+                "pkgNotifs=0"
+            } else {
+                samePkg.joinToString(";") { sbn ->
+                    val n = sbn.notification
+                    val ex = n.extras
+                    val callType = ex?.getInt("android.callType", -1) ?: -1
+                    val isSum = (n.flags and Notification.FLAG_GROUP_SUMMARY) != 0
+                    val acts = n.actions?.joinToString(",") { a ->
+                        val t = a.title?.toString() ?: "null"
+                        val hasPi = a.actionIntent != null
+                        "$t(pi=$hasPi)"
+                    } ?: "none"
+                    "id=${sbn.id},cat=${n.category},ct=$callType,sum=$isSum,acts=[$acts]"
+                }
+            }
+            return FreshActionsResult(null, null, info)
+        }
+
+        private fun extractActionsStatic(
+            n: Notification,
+            extras: Bundle?
+        ): Pair<PendingIntent?, PendingIntent?> {
+            var answerPi = if (extras != null) {
+                getParcelableSafeStatic(extras, "android.answerIntent", PendingIntent::class.java)
+            } else {
+                null
+            }
+            var declinePi = if (extras != null) {
+                getParcelableSafeStatic(extras, "android.declineIntent", PendingIntent::class.java)
+            } else {
+                null
+            }
+
+            val actions = n.actions ?: emptyArray()
+            for (action in actions) {
+                val title = action.title?.toString()?.lowercase().orEmpty()
+                if (answerPi == null && answerWords.any { title.contains(it) }) {
+                    answerPi = action.actionIntent
+                } else if (declinePi == null && declineWords.any { title.contains(it) }) {
+                    declinePi = action.actionIntent
+                }
+            }
+            return answerPi to declinePi
+        }
+
+        @Suppress("DEPRECATION")
+        private fun <T : Parcelable> getParcelableSafeStatic(
+            bundle: Bundle,
+            key: String,
+            clazz: Class<T>
+        ): T? {
+            return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                bundle.getParcelable(key, clazz)
+            } else {
+                bundle.getParcelable(key)
+            }
+        }
+    }
 
     override fun onListenerConnected() {
         super.onListenerConnected()
+        instance = this
         CallBridgeManager.isListenerConnected = true
-        CallBridgeManager.log("Служба уведомлений подключена")
+        CallBridgeManager.log("Слушатель уведомлений подключён")
     }
 
     override fun onListenerDisconnected() {
+        instance = null
         CallBridgeManager.isListenerConnected = false
-        CallBridgeManager.log("Служба уведомлений отключена")
+        CallBridgeManager.log("Слушатель уведомлений отключён, запрос rebind")
         try {
             requestRebind(ComponentName(this, VoipListenerService::class.java))
         } catch (_: Exception) {
@@ -46,60 +158,80 @@ class VoipListenerService : NotificationListenerService() {
         super.onListenerDisconnected()
     }
 
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        // Не останавливаем службу при смахивании MainActivity из недавних
+        CallBridgeManager.log("Задача закрыта (слушатель остаётся активным)")
+        super.onTaskRemoved(rootIntent)
+    }
+
+    override fun onDestroy() {
+        if (instance === this) {
+            instance = null
+        }
+        CallBridgeManager.isListenerConnected = false
+        super.onDestroy()
+    }
+
     override fun onNotificationPosted(sbn: StatusBarNotification) {
+        val pkg = sbn.packageName ?: return
         val n = sbn.notification ?: return
-        val extras = n.extras ?: return
+        val extras = n.extras ?: Bundle()
 
-        if ((n.flags and Notification.FLAG_GROUP_SUMMARY) != 0) return
-
-        if (n.category == "missed_call") {
+        val isMissed = n.category == "missed_call"
+        if (isMissed) {
             CallBridgeManager.endCallByKey(sbn.key)
             return
         }
 
         val isCallCategory = n.category == Notification.CATEGORY_CALL
-        val template = extras.getString(Notification.EXTRA_TEMPLATE)
-        val isCallStyle = template == "android.app.Notification\$CallStyle"
+        val isCallStyle = extras.getString(Notification.EXTRA_TEMPLATE) ==
+            "android.app.Notification\$CallStyle"
         if (!isCallCategory && !isCallStyle) return
 
-        val appLabel = resolveAppLabel(sbn.packageName)
+        val appLabel = resolveAppLabel(pkg)
         if (appLabel == null) {
-            CallBridgeManager.log("Звонок из неизвестного пакета: ${sbn.packageName}")
+            CallBridgeManager.log("Звонок из неизвестного пакета: $pkg")
             return
         }
 
-        // 1 = incoming, 2 = ongoing (принят на телефоне), 3 = screening
+        val isOngoing = (n.flags and (
+            Notification.FLAG_ONGOING_EVENT or Notification.FLAG_FOREGROUND_SERVICE
+            )) != 0
+        val isGroupSummary = (n.flags and Notification.FLAG_GROUP_SUMMARY) != 0
         val callType = extras.getInt("android.callType", -1)
-        if (callType == 2 || callType == 3) {
-            CallBridgeManager.endCallByKey(sbn.key)
+        val (answerPi, declinePi) = extractActionsStatic(n, extras)
+
+        // Отсекаем пустое групповое резюме, только если в нём нет ни callType=1, ни кнопок
+        if (isGroupSummary && callType != 1 && answerPi == null && declinePi == null) {
             return
         }
 
-        val isOngoing = (n.flags and
-            (Notification.FLAG_ONGOING_EVENT or Notification.FLAG_FOREGROUND_SERVICE)) != 0
-        val (answerPi, declinePi) = extractActions(n, extras)
-
-        // Не требуем FLAG_ONGOING_EVENT: AyuGram шлёт звонок только с HIGH_PRIORITY
         val isIncoming = when {
-            callType != -1 -> callType == 1
+            callType == 1 -> true
+            callType != -1 -> false // 2 = ongoing, 3 = screening
             answerPi != null -> true
             isOngoing -> (n.actions?.size ?: 0) >= 2
             else -> false
         }
+
         if (!isIncoming) {
-            CallBridgeManager.endCallByKey(sbn.key)
-            CallBridgeManager.log(
-                "SKIP $appLabel: flags=0x${n.flags.toString(16)} type=$callType " +
-                    "actions=${n.actions?.size ?: 0} ans=${answerPi != null} " +
-                    "dec=${declinePi != null} cat=${n.category ?: "null"}"
-            )
+            if (callType == 2 || callType == 3) {
+                CallBridgeManager.endCallByKey(sbn.key)
+            } else {
+                CallBridgeManager.log(
+                    "SKIP $appLabel: callType=$callType ongoing=$isOngoing sum=$isGroupSummary " +
+                        "actions=${n.actions?.size ?: 0} ans=${answerPi != null} " +
+                        "dec=${declinePi != null} cat=${n.category ?: "null"}"
+                )
+            }
             return
         }
 
         val caller = extractCaller(extras)
         CallBridgeManager.handleIncomingCall(
-            context = this,
+            context = applicationContext,
             sbnKey = sbn.key,
+            pkgName = pkg,
             appLabel = appLabel,
             caller = caller,
             answerPi = answerPi,
@@ -115,50 +247,20 @@ class VoipListenerService : NotificationListenerService() {
         knownPackages[pkg]?.let { return it }
         if (pkg.contains("ayugram", ignoreCase = true)) return "AyuGram"
         if (pkg.contains("telegram", ignoreCase = true)) return "Telegram"
+        if (pkg.contains("whatsapp", ignoreCase = true)) return "WhatsApp"
         return null
     }
 
     private fun extractCaller(extras: Bundle): String {
-        extras.getCharSequence(Notification.EXTRA_TITLE)?.toString()
-            ?.takeIf { it.isNotBlank() }?.let { return it }
-
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-            val person = getParcelableSafe(extras, "android.callPerson", Person::class.java)
-            person?.name?.toString()?.takeIf { it.isNotBlank() }?.let { return it }
+            val person = getParcelableSafeStatic(extras, "android.callPerson", Person::class.java)
+            val personName = person?.name?.toString()?.trim()
+            if (!personName.isNullOrEmpty()) return personName
         }
-
-        return "Incoming call"
-    }
-
-    private fun extractActions(
-        n: Notification,
-        extras: Bundle
-    ): Pair<PendingIntent?, PendingIntent?> {
-        var answerPi = getParcelableSafe(extras, "android.answerIntent", PendingIntent::class.java)
-        var declinePi = getParcelableSafe(extras, "android.declineIntent", PendingIntent::class.java)
-
-        val actions = n.actions ?: emptyArray()
-        for (action in actions) {
-            val title = action.title?.toString()?.lowercase().orEmpty()
-            if (answerPi == null && answerWords.any { title.contains(it) }) {
-                answerPi = action.actionIntent
-            } else if (declinePi == null && declineWords.any { title.contains(it) }) {
-                declinePi = action.actionIntent
-            }
-        }
-        return answerPi to declinePi
-    }
-
-    @Suppress("DEPRECATION")
-    private fun <T : Parcelable> getParcelableSafe(
-        extras: Bundle,
-        key: String,
-        clazz: Class<T>
-    ): T? {
-        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            extras.getParcelable(key, clazz)
-        } else {
-            extras.getParcelable(key)
-        }
+        val title = extras.getCharSequence(Notification.EXTRA_TITLE)?.toString()?.trim()
+        if (!title.isNullOrEmpty()) return title
+        val text = extras.getCharSequence(Notification.EXTRA_TEXT)?.toString()?.trim()
+        if (!text.isNullOrEmpty()) return text
+        return "Входящий звонок"
     }
 }

@@ -7,6 +7,8 @@ import android.bluetooth.BluetoothAdapter
 import android.bluetooth.BluetoothDevice
 import android.bluetooth.BluetoothManager
 import android.content.BroadcastReceiver
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
@@ -27,6 +29,7 @@ import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.Spinner
 import android.widget.TextView
+import android.widget.Toast
 
 class MainActivity : Activity() {
 
@@ -34,19 +37,15 @@ class MainActivity : Activity() {
     private lateinit var tvLogs: TextView
     private lateinit var spinner: Spinner
     private var bondedList: List<BluetoothDevice> = emptyList()
-    private var hasPlaceholder = false
-    private var suppressSpinnerCallback = false
+    private var ignoreSpinnerSelection = false
 
     private val logListener: (String) -> Unit = { text ->
-        runOnUiThread {
-            tvLogs.text = text
-            updateStatusText()
-        }
+        runOnUiThread { tvLogs.text = text }
     }
 
-    private val btStateReceiver = object : BroadcastReceiver() {
-        override fun onReceive(context: Context, intent: Intent) {
-            if (intent.action == BluetoothAdapter.ACTION_STATE_CHANGED) {
+    private val btReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent?.action == BluetoothAdapter.ACTION_STATE_CHANGED) {
                 refreshStatusAndDevices()
             }
         }
@@ -58,23 +57,24 @@ class MainActivity : Activity() {
         val scroll = ScrollView(this)
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(40, 40, 40, 48)
+            setPadding(40, 48, 40, 48)
         }
 
         val tvVersion = TextView(this).apply {
-            text = "Версия 1.1  (WhatsApp / Teams / AyuGram / Telegram)"
-            textSize = 12f
-            alpha = 0.7f
-            setPadding(0, 0, 0, 10)
+            text = "VoIP Bridge Phone — Версия 1.4 (watch: 1.1)"
+            textSize = 15f
+            typeface = Typeface.DEFAULT_BOLD
+            setPadding(0, 0, 0, 12)
         }
 
         tvStatus = TextView(this).apply {
             textSize = 13f
-            setPadding(0, 0, 0, 20)
+            setPadding(0, 0, 0, 18)
         }
 
         val btnNotif = Button(this).apply {
             text = "1. Доступ к уведомлениям"
+            isAllCaps = false
             setOnClickListener {
                 startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
             }
@@ -82,6 +82,7 @@ class MainActivity : Activity() {
 
         val btnBt = Button(this).apply {
             text = "2. Разрешение Bluetooth"
+            isAllCaps = false
             setOnClickListener {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                     requestPermissions(arrayOf(Manifest.permission.BLUETOOTH_CONNECT), 101)
@@ -92,11 +93,25 @@ class MainActivity : Activity() {
         @SuppressLint("BatteryLife")
         val btnBattery = Button(this).apply {
             text = "3. Батарея: Без ограничений"
+            isAllCaps = false
             setOnClickListener {
                 startActivity(
                     Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
                         data = Uri.parse("package:$packageName")
                     }
+                )
+            }
+        }
+
+        val btnOverlay = Button(this).apply {
+            text = "4. Поверх других приложений (для фона)"
+            isAllCaps = false
+            setOnClickListener {
+                startActivity(
+                    Intent(
+                        Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                        Uri.parse("package:$packageName")
+                    )
                 )
             }
         }
@@ -114,9 +129,9 @@ class MainActivity : Activity() {
                     position: Int,
                     id: Long
                 ) {
-                    if (suppressSpinnerCallback) return
-                    val listIdx = if (hasPlaceholder) position - 1 else position
-                    val dev = bondedList.getOrNull(listIdx) ?: return
+                    if (ignoreSpinnerSelection) return
+                    val idx = position - 1 // 0 = плейсхолдер
+                    val dev = bondedList.getOrNull(idx) ?: return
                     if (dev.address != CallBridgeManager.getWatchMac(this@MainActivity)) {
                         CallBridgeManager.saveWatchMac(this@MainActivity, dev.address)
                     }
@@ -128,10 +143,12 @@ class MainActivity : Activity() {
 
         val btnTest = Button(this).apply {
             text = "Тест звонка на часы"
+            isAllCaps = false
             setOnClickListener {
                 CallBridgeManager.handleIncomingCall(
-                    context = this@MainActivity,
+                    context = applicationContext,
                     sbnKey = "test_call_key",
+                    pkgName = packageName,
                     appLabel = "WhatsApp",
                     caller = "Test Call (OnePlus)",
                     answerPi = null,
@@ -143,22 +160,43 @@ class MainActivity : Activity() {
 
         val btnStopTest = Button(this).apply {
             text = "Сбросить тест"
+            isAllCaps = false
             setOnClickListener {
                 CallBridgeManager.endCallByKey("test_call_key")
             }
         }
 
-        val btnClearLogs = Button(this).apply {
+        val logButtonsRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, 12, 0, 8)
+        }
+
+        val btnCopyLog = Button(this).apply {
+            text = "Копировать лог"
+            isAllCaps = false
+            setOnClickListener {
+                val cm = getSystemService(ClipboardManager::class.java)
+                cm?.setPrimaryClip(ClipData.newPlainText("VoipBridgeLog", CallBridgeManager.getLogs()))
+                Toast.makeText(this@MainActivity, "Лог скопирован", Toast.LENGTH_SHORT).show()
+            }
+        }
+
+        val btnClearLog = Button(this).apply {
             text = "Очистить лог"
+            isAllCaps = false
             setOnClickListener {
                 CallBridgeManager.clearLogs()
             }
         }
 
+        val halfParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        logButtonsRow.addView(btnCopyLog, halfParams)
+        logButtonsRow.addView(btnClearLog, LinearLayout.LayoutParams(halfParams))
+
         tvLogs = TextView(this).apply {
-            textSize = 12f
+            textSize = 11.5f
             typeface = Typeface.MONOSPACE
-            setPadding(0, 20, 0, 0)
+            setPadding(0, 12, 0, 0)
         }
 
         root.addView(tvVersion)
@@ -166,11 +204,12 @@ class MainActivity : Activity() {
         root.addView(btnNotif)
         root.addView(btnBt)
         root.addView(btnBattery)
+        root.addView(btnOverlay)
         root.addView(tvSelect)
         root.addView(spinner)
         root.addView(btnTest)
         root.addView(btnStopTest)
-        root.addView(btnClearLogs)
+        root.addView(logButtonsRow)
         root.addView(tvLogs)
         scroll.addView(root)
         setContentView(scroll)
@@ -181,12 +220,18 @@ class MainActivity : Activity() {
 
     override fun onStart() {
         super.onStart()
-        registerReceiver(btStateReceiver, IntentFilter(BluetoothAdapter.ACTION_STATE_CHANGED))
+        val filter = IntentFilter(BluetoothAdapter.ACTION_STATE_CHANGED)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            registerReceiver(btReceiver, filter, Context.RECEIVER_EXPORTED)
+        } else {
+            @Suppress("UnspecifiedRegisterReceiverFlag")
+            registerReceiver(btReceiver, filter)
+        }
     }
 
     override fun onStop() {
         try {
-            unregisterReceiver(btStateReceiver)
+            unregisterReceiver(btReceiver)
         } catch (_: Exception) {
         }
         super.onStop()
@@ -203,9 +248,7 @@ class MainActivity : Activity() {
         grantResults: IntArray
     ) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
-        if (requestCode == 101) {
-            refreshStatusAndDevices()
-        }
+        refreshStatusAndDevices()
     }
 
     override fun onDestroy() {
@@ -215,39 +258,13 @@ class MainActivity : Activity() {
         super.onDestroy()
     }
 
-    private fun isNotifAccessEnabled(): Boolean =
-        Settings.Secure.getString(
+    @SuppressLint("MissingPermission")
+    private fun refreshStatusAndDevices() {
+        val notifEnabled = Settings.Secure.getString(
             contentResolver,
             "enabled_notification_listeners"
         )?.contains(packageName) == true
 
-    private fun isBtPermissionGranted(): Boolean =
-        Build.VERSION.SDK_INT < Build.VERSION_CODES.S ||
-            checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) ==
-            PackageManager.PERMISSION_GRANTED
-
-    private fun updateStatusText() {
-        val notifEnabled = isNotifAccessEnabled()
-        val btGranted = isBtPermissionGranted()
-        val adapter = getSystemService(BluetoothManager::class.java)?.adapter
-        val btState = when {
-            !btGranted -> "НЕТ ПРАВ"
-            adapter == null -> "НЕТ"
-            adapter.isEnabled -> "ВКЛ"
-            else -> "ВЫКЛ"
-        }
-        val batteryOk = getSystemService(PowerManager::class.java)
-            ?.isIgnoringBatteryOptimizations(packageName) == true
-        val listenerState = if (CallBridgeManager.isListenerConnected) "OK" else "ОЖИДАНИЕ"
-
-        tvStatus.text = "Уведомления: ${if (notifEnabled) "OK" else "НЕТ"}  |  " +
-            "Слушатель: $listenerState\n" +
-            "BT: $btState  |  Батарея: ${if (batteryOk) "OK" else "ограничена"}"
-    }
-
-    @SuppressLint("MissingPermission")
-    private fun refreshStatusAndDevices() {
-        val notifEnabled = isNotifAccessEnabled()
         if (notifEnabled && !CallBridgeManager.isListenerConnected) {
             try {
                 NotificationListenerService.requestRebind(
@@ -256,72 +273,74 @@ class MainActivity : Activity() {
             } catch (_: Exception) {
             }
         }
-        updateStatusText()
 
-        if (!isBtPermissionGranted()) {
+        val btGranted = Build.VERSION.SDK_INT < Build.VERSION_CODES.S ||
+            checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) ==
+            PackageManager.PERMISSION_GRANTED
+
+        val adapter = getSystemService(BluetoothManager::class.java)?.adapter
+        val btStatus = when {
+            !btGranted -> "НЕТ ПРАВ"
+            adapter == null -> "НЕТ BT"
+            adapter.isEnabled -> "ВКЛ"
+            else -> "ВЫКЛ"
+        }
+
+        val pm = getSystemService(PowerManager::class.java)
+        val batteryOk = pm?.isIgnoringBatteryOptimizations(packageName) == true
+        val overlayOk = Settings.canDrawOverlays(this)
+        val listenerText = if (CallBridgeManager.isListenerConnected) "OK" else "ОЖИДАНИЕ"
+
+        tvStatus.text = "Уведомления: ${if (notifEnabled) "OK" else "НЕТ"}  |  " +
+            "Слушатель: $listenerText  |  " +
+            "BT: $btStatus\n" +
+            "Батарея: ${if (batteryOk) "OK" else "ограничена"}  |  " +
+            "Overlay: ${if (overlayOk) "OK" else "НЕТ"}"
+
+        ignoreSpinnerSelection = true
+        if (!btGranted) {
             bondedList = emptyList()
-            hasPlaceholder = false
             spinner.adapter = ArrayAdapter(
                 this,
                 android.R.layout.simple_spinner_dropdown_item,
-                listOf("Нет разрешения Bluetooth")
+                listOf("— Выдайте разрешение Bluetooth —")
             )
+            ignoreSpinnerSelection = false
             return
         }
 
-        val adapter = getSystemService(BluetoothManager::class.java)?.adapter
         if (adapter == null || !adapter.isEnabled) {
             bondedList = emptyList()
-            hasPlaceholder = false
             spinner.adapter = ArrayAdapter(
                 this,
                 android.R.layout.simple_spinner_dropdown_item,
-                listOf("Bluetooth выключен — включите BT")
+                listOf("— Включите Bluetooth —")
             )
+            ignoreSpinnerSelection = false
             return
         }
 
         bondedList = adapter.bondedDevices?.toList().orEmpty()
-        if (bondedList.isEmpty()) {
-            hasPlaceholder = false
-            spinner.adapter = ArrayAdapter(
-                this,
-                android.R.layout.simple_spinner_dropdown_item,
-                listOf("Нет сопряжённых устройств")
-            )
-            return
-        }
+        val labels = mutableListOf("— Выберите часы —")
+        labels.addAll(bondedList.map { "${it.name ?: "Device"} (${it.address})" })
+        spinner.adapter = ArrayAdapter(this, android.R.layout.simple_spinner_dropdown_item, labels)
 
         val savedMac = CallBridgeManager.getWatchMac(this)
-        val matchedIdx = when {
+        val idx = when {
             savedMac != null -> bondedList.indexOfFirst { it.address == savedMac }
             else -> bondedList.indexOfFirst {
                 (it.name ?: "").contains("OPPO", true) ||
                     (it.name ?: "").contains("Watch", true)
             }
         }
-
-        val labels = bondedList.map { "${it.name ?: "Device"} (${it.address})" }
-        suppressSpinnerCallback = true
-        if (matchedIdx >= 0) {
-            hasPlaceholder = false
-            spinner.adapter = ArrayAdapter(this, android.R.layout.simple_spinner_dropdown_item, labels)
-            spinner.setSelection(matchedIdx, false)
+        if (idx >= 0) {
+            spinner.setSelection(idx + 1, false)
             if (savedMac == null) {
-                bondedList.getOrNull(matchedIdx)?.let {
-                    CallBridgeManager.saveWatchMac(this, it.address)
-                }
+                CallBridgeManager.saveWatchMac(this, bondedList[idx].address)
             }
         } else {
-            hasPlaceholder = true
-            val withPlaceholder = listOf("— Выберите часы —") + labels
-            spinner.adapter = ArrayAdapter(
-                this,
-                android.R.layout.simple_spinner_dropdown_item,
-                withPlaceholder
-            )
             spinner.setSelection(0, false)
         }
-        spinner.post { suppressSpinnerCallback = false }
+        ignoreSpinnerSelection = false
     }
 }
