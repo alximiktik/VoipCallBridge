@@ -36,7 +36,7 @@ class CallReceiverService : Service() {
         const val EXTRA_CALL_ID = "extra_call_id"
         const val EXTRA_APP = "extra_app"
         const val EXTRA_CALLER = "extra_caller"
-        const val LOCAL_TEST_ID = "local-test"
+        const val LOCAL_TEST_ID = "local_test_call"
 
         private val socketLock = Any()
         private val writeExecutor = Executors.newSingleThreadExecutor()
@@ -53,6 +53,9 @@ class CallReceiverService : Service() {
         @Volatile
         var onCallEnded: ((String) -> Unit)? = null
 
+        fun isCallActive(callId: String): Boolean =
+            callId == LOCAL_TEST_ID || (callId.isNotEmpty() && activeCallId == callId)
+
         fun start(context: Context) {
             try {
                 val intent = Intent(context, CallReceiverService::class.java)
@@ -61,9 +64,6 @@ class CallReceiverService : Service() {
                 Log.e(TAG, "Cannot start service: ${e.message}")
             }
         }
-
-        fun isCallActive(callId: String): Boolean =
-            callId == LOCAL_TEST_ID || (callId.isNotEmpty() && activeCallId == callId)
 
         fun sendAction(cmd: String, callId: String) {
             if (callId == LOCAL_TEST_ID) return
@@ -339,7 +339,10 @@ class CallReceiverService : Service() {
     }
 
     private fun dismissCallUi(callId: String) {
-        getSystemService(NotificationManager::class.java)?.cancel(NOTIF_CALL_ID)
+        val current = activeCallId
+        if (current == null || current == callId) {
+            getSystemService(NotificationManager::class.java)?.cancel(NOTIF_CALL_ID)
+        }
         onCallEnded?.invoke(callId)
     }
 }

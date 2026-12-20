@@ -31,7 +31,9 @@
             android:excludeFromRecents="true"
             android:exported="false"
             android:launchMode="singleTop"
+            android:noHistory="true"
             android:showOnLockScreen="true"
+            android:taskAffinity=""
             android:theme="@android:style/Theme.DeviceDefault.NoActionBar.Fullscreen"
             android:turnScreenOn="true" />
 

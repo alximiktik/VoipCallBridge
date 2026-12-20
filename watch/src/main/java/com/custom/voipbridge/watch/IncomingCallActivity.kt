@@ -28,12 +28,12 @@ class IncomingCallActivity : Activity() {
     private var callId: String = ""
     private var vibrator: Vibrator? = null
     private val handler = Handler(Looper.getMainLooper())
-    private val timeoutRunnable = Runnable { finish() }
+    private val timeoutRunnable = Runnable { closeToWatchFace() }
 
     private val endCallback: (String) -> Unit = { endedId ->
         runOnUiThread {
             if (endedId.isEmpty() || endedId == callId) {
-                finish()
+                closeToWatchFace()
             }
         }
     }
@@ -137,7 +137,7 @@ class IncomingCallActivity : Activity() {
             iconRes = android.R.drawable.ic_menu_close_clear_cancel
         ) {
             CallReceiverService.sendAction("decline", callId)
-            finish()
+            closeToWatchFace()
         }
 
         val spacer = View(this)
@@ -147,7 +147,7 @@ class IncomingCallActivity : Activity() {
             iconRes = android.R.drawable.sym_action_call
         ) {
             CallReceiverService.sendAction("answer", callId)
-            finish()
+            closeToWatchFace()
         }
 
         buttonsRow.addView(btnDecline, LinearLayout.LayoutParams(dp(58), dp(58)))
@@ -195,6 +195,14 @@ class IncomingCallActivity : Activity() {
             .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
             .build()
         vib.vibrate(effect, attrs)
+    }
+
+    private fun closeToWatchFace() {
+        try {
+            finishAndRemoveTask()
+        } catch (_: Exception) {
+            finish()
+        }
     }
 
     private fun dp(value: Int): Int =
