@@ -51,6 +51,9 @@ object CallBridgeManager {
         val caller: String,
         @Volatile var answerIntent: PendingIntent?,
         @Volatile var declineIntent: PendingIntent?,
+        @Volatile var hangupIntent: PendingIntent? = null,
+        @Volatile var isOngoing: Boolean = false,
+        @Volatile var audioActiveSeen: Boolean = false,
         @Volatile var lastNotifiedAt: Long = 0L,
         @Volatile var actionSentAt: Long = 0L,
         @Volatile var ended: Boolean = false,
@@ -82,6 +85,65 @@ object CallBridgeManager {
 
     @Volatile
     var isListenerConnected: Boolean = false
+
+    @Volatile
+    private var audioWatchRunning: Boolean = false
+
+    @Volatile
+    private var audioWatchCtx: Context? = null
+
+    private const val AUDIO_POLL_MS = 600L
+
+    private val audioWatchRunnable = object : Runnable {
+        override fun run() {
+            val ctx = audioWatchCtx
+            if (ctx == null || callsById.isEmpty()) {
+                audioWatchRunning = false
+                return
+            }
+            val mode = audioModeName(ctx)
+            val isAudioInCall = mode == "IN_COMM" || mode == "IN_CALL"
+
+            for (call in callsById.values) {
+                if (call.isTest || call.ended) continue
+                if (isAudioInCall) {
+                    call.audioActiveSeen = true
+                    if (!call.isOngoing) {
+                        // Вызов принят (на телефоне или часах) — сразу закрываем экран звонка на часах
+                        call.isOngoing = true
+                        log("AUTO-END (audio=$mode): ${call.appLabel}")
+                        sendCmdToWatch(
+                            appCtx = ctx,
+                            callId = call.callId,
+                            payload = JSONObject()
+                                .put("cmd", "end")
+                                .put("id", call.callId)
+                                .toString() + "\n",
+                            closeAfter = false,
+                            allowFallback = true
+                        )
+                    }
+                } else if (call.audioActiveSeen && mode == "NORMAL") {
+                    // Разговор завершился по аудиорежиму
+                    log("AUDIO NORMAL -> END: ${call.appLabel}")
+                    endCallByKey(call.sbnKey)
+                }
+            }
+
+            if (callsById.isNotEmpty()) {
+                mainHandler.postDelayed(this, AUDIO_POLL_MS)
+            } else {
+                audioWatchRunning = false
+            }
+        }
+    }
+
+    private fun ensureAudioWatch(appCtx: Context) {
+        audioWatchCtx = appCtx.applicationContext
+        if (audioWatchRunning) return
+        audioWatchRunning = true
+        mainHandler.postDelayed(audioWatchRunnable, AUDIO_POLL_MS)
+    }
 
     private val logLines = ArrayDeque<String>()
     private val timeFmt = SimpleDateFormat("HH:mm:ss", Locale.US)
@@ -207,7 +269,76 @@ object CallBridgeManager {
             "RING: $appLabel — $caller " +
                 "(ans=${describePiShort(answerPi)}, dec=${describePiShort(declinePi)})"
         )
+        if (!isTest) ensureAudioWatch(context.applicationContext)
         connectAndRing(context.applicationContext, call)
+    }
+
+    fun handleOngoingCall(
+        context: Context,
+        sbnKey: String,
+        pkgName: String,
+        appLabel: String,
+        caller: String,
+        hangupPi: PendingIntent?
+    ) {
+        val appCtx = context.applicationContext
+        // Находим вызов по sbnKey или любому активному вызову того же пакета
+        val matching = callsById.values.filter {
+            !it.isTest && !it.ended && (it.sbnKey == sbnKey || it.pkgName == pkgName)
+        }
+        val target = matching.firstOrNull { it.sbnKey == sbnKey } ?: matching.firstOrNull()
+        if (target != null) {
+            target.isOngoing = true
+            if (hangupPi != null) target.hangupIntent = hangupPi
+            // Закрываем возможные дубли того же пакета с другим sbnKey
+            for (other in matching) {
+                if (other.callId != target.callId) {
+                    cleanupCall(other)
+                }
+            }
+            if (target.sbnKey != sbnKey) {
+                callsByKey.remove(target.sbnKey)
+                callsByKey[sbnKey] = target
+            }
+            log("ONGOING: $appLabel (hangup=${describePiShort(target.hangupIntent)})")
+            ensureAudioWatch(appCtx)
+            val payload = JSONObject()
+                .put("cmd", "ongoing")
+                .put("id", target.callId)
+                .put("app", appLabel)
+                .put("caller", caller)
+                .put("canHangup", target.hangupIntent != null)
+                .toString() + "\n"
+            sendCmdToWatch(appCtx, target.callId, payload, closeAfter = false, allowFallback = true)
+            return
+        }
+
+        // Если входящий звонок не успел зафиксироваться, регистрируем активный разговор сразу
+        val callId = UUID.randomUUID().toString()
+        val call = ActiveCall(
+            sbnKey = sbnKey,
+            pkgName = pkgName,
+            callId = callId,
+            appLabel = appLabel,
+            caller = caller,
+            answerIntent = null,
+            declineIntent = null,
+            hangupIntent = hangupPi,
+            isOngoing = true,
+            lastNotifiedAt = System.currentTimeMillis()
+        )
+        callsByKey[sbnKey] = call
+        callsById[callId] = call
+        log("ONGOING(new): $appLabel (hangup=${describePiShort(hangupPi)})")
+        ensureAudioWatch(appCtx)
+        val payload = JSONObject()
+            .put("cmd", "ongoing")
+            .put("id", callId)
+            .put("app", appLabel)
+            .put("caller", caller)
+            .put("canHangup", hangupPi != null)
+            .toString() + "\n"
+        sendCmdToWatch(appCtx, callId, payload, closeAfter = false, allowFallback = true)
     }
 
     fun endCallByKey(sbnKey: String) {
@@ -215,7 +346,17 @@ object CallBridgeManager {
         call.ended = true
         callsById.remove(call.callId)
         log("END: ${call.appLabel}")
-        sendEndAndClose(call.callId)
+        val payload = JSONObject()
+            .put("cmd", "end")
+            .put("id", call.callId)
+            .toString() + "\n"
+        sendCmdToWatch(
+            appCtx = audioWatchCtx,
+            callId = call.callId,
+            payload = payload,
+            closeAfter = true,
+            allowFallback = !call.isTest
+        )
     }
 
     private fun connectAndRing(appCtx: Context, call: ActiveCall) {
@@ -327,11 +468,14 @@ object CallBridgeManager {
                         if (!target.isTest) {
                             target.actionSentAt = System.currentTimeMillis()
                             target.lastNotifiedAt = target.actionSentAt
-                            handleCallAction(appCtx, target, isAnswer = true)
+                            target.isOngoing = true
+                            handleCallAction(appCtx, target, isAnswer = true, isHangup = false)
+                            // Оставляем сокет открытым, чтобы передать "ongoing" и принять "hangup"
+                            continue
                         } else {
                             cleanupCall(target)
+                            break
                         }
-                        break
                     }
 
                     "decline" -> {
@@ -339,8 +483,18 @@ object CallBridgeManager {
                         if (!target.isTest) {
                             target.actionSentAt = System.currentTimeMillis()
                             target.lastNotifiedAt = target.actionSentAt
-                            handleCallAction(appCtx, target, isAnswer = false)
+                            handleCallAction(appCtx, target, isAnswer = false, isHangup = false)
                         } else {
+                            cleanupCall(target)
+                        }
+                        break
+                    }
+
+                    "hangup" -> {
+                        log("Часы -> HANGUP (${target.appLabel})")
+                        if (!target.isTest) {
+                            target.actionSentAt = System.currentTimeMillis()
+                            handleCallAction(appCtx, target, isAnswer = false, isHangup = true)
                             cleanupCall(target)
                         }
                         break
@@ -354,17 +508,30 @@ object CallBridgeManager {
         }
     }
 
-    private fun handleCallAction(appCtx: Context, call: ActiveCall, isAnswer: Boolean) {
+    private fun handleCallAction(
+        appCtx: Context,
+        call: ActiveCall,
+        isAnswer: Boolean,
+        isHangup: Boolean
+    ) {
         val pm = appCtx.getSystemService(PowerManager::class.java)
         val wl = pm?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "$TAG:action")
         wl?.acquire(5_000L)
 
-        val actionName = if (isAnswer) "ANSWER" else "DECLINE"
+        val actionName = when {
+            isHangup -> "HANGUP"
+            isAnswer -> "ANSWER"
+            else -> "DECLINE"
+        }
         val label = "${call.appLabel} $actionName"
 
         // Сначала пробуем вытащить свежие PI из activeNotifications для любого мессенджера
         val freshResult = VoipListenerService.fetchFreshActions(call.sbnKey, call.pkgName)
-        val cachedPi = if (isAnswer) call.answerIntent else call.declineIntent
+        val cachedPi = when {
+            isHangup -> call.hangupIntent ?: call.declineIntent
+            isAnswer -> call.answerIntent
+            else -> call.declineIntent
+        }
         val freshPi = if (isAnswer) freshResult.answerPi else freshResult.declinePi
         val pi = freshPi ?: cachedPi
         val isFresh = freshPi != null
@@ -567,21 +734,53 @@ object CallBridgeManager {
         }
     }
 
-    private fun sendEndAndClose(callId: String) {
+    private fun sendCmdToWatch(
+        appCtx: Context?,
+        callId: String,
+        payload: String,
+        closeAfter: Boolean,
+        allowFallback: Boolean
+    ) {
         writeExecutor.execute {
-            val socket = synchronized(socketLock) {
+            val existing = synchronized(socketLock) {
                 if (activeCallId == callId) activeSocket else null
-            } ?: return@execute
+            }
+            if (existing != null) {
+                try {
+                    existing.outputStream.write(payload.toByteArray(Charsets.UTF_8))
+                    existing.outputStream.flush()
+                    if (closeAfter) closeSocket(existing)
+                    return@execute
+                } catch (_: IOException) {
+                    closeSocket(existing)
+                }
+            }
+
+            if (!allowFallback || appCtx == null) return@execute
+            val mac = getWatchMac(appCtx) ?: return@execute
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+                appCtx.checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT)
+                != PackageManager.PERMISSION_GRANTED
+            ) {
+                return@execute
+            }
+
+            var fallbackSocket: BluetoothSocket? = null
             try {
-                val payload = JSONObject()
-                    .put("cmd", "end")
-                    .put("id", callId)
-                    .toString() + "\n"
-                socket.outputStream.write(payload.toByteArray(Charsets.UTF_8))
-                socket.outputStream.flush()
-            } catch (_: IOException) {
+                val adapter = appCtx.getSystemService(BluetoothManager::class.java)?.adapter
+                if (adapter == null || !adapter.isEnabled) return@execute
+                val device = adapter.getRemoteDevice(mac)
+                fallbackSocket = device.createRfcommSocketToServiceRecord(SERVICE_UUID)
+                fallbackSocket.connect()
+                fallbackSocket.outputStream.write(payload.toByteArray(Charsets.UTF_8))
+                fallbackSocket.outputStream.flush()
+                log("Команда доставлена через резервный BT-сокет")
+            } catch (_: Exception) {
             } finally {
-                closeSocket(socket)
+                try {
+                    fallbackSocket?.close()
+                } catch (_: IOException) {
+                }
             }
         }
     }

@@ -215,7 +215,17 @@ class VoipListenerService : NotificationListenerService() {
         }
 
         if (!isIncoming) {
-            if (callType == 2 || callType == 3) {
+            if (callType == 2) {
+                val caller = extractCaller(extras)
+                CallBridgeManager.handleOngoingCall(
+                    context = applicationContext,
+                    sbnKey = sbn.key,
+                    pkgName = pkg,
+                    appLabel = appLabel,
+                    caller = caller,
+                    hangupPi = declinePi
+                )
+            } else if (callType == 3) {
                 CallBridgeManager.endCallByKey(sbn.key)
             } else {
                 CallBridgeManager.log(

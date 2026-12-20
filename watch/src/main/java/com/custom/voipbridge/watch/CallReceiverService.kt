@@ -30,8 +30,12 @@ class CallReceiverService : Service() {
 
         const val CHANNEL_BG = "voip_bridge_bg"
         const val CHANNEL_CALL = "voip_bridge_call"
+        const val CHANNEL_ONGOING = "voip_bridge_ongoing"
         const val NOTIF_BG_ID = 1001
         const val NOTIF_CALL_ID = 1002
+        const val NOTIF_ONGOING_ID = 1003
+
+        const val ACTION_HANGUP = "com.custom.voipbridge.watch.ACTION_HANGUP"
 
         const val EXTRA_CALL_ID = "extra_call_id"
         const val EXTRA_APP = "extra_app"
@@ -70,6 +74,7 @@ class CallReceiverService : Service() {
             writeExecutor.execute {
                 val socket = synchronized(socketLock) { activeSocket }
                 if (socket == null || !socket.isConnected) return@execute
+                var failed = false
                 try {
                     val payload = JSONObject()
                         .put("cmd", cmd)
@@ -79,9 +84,13 @@ class CallReceiverService : Service() {
                     socket.outputStream.flush()
                     Log.d(TAG, "Sent -> $cmd ($callId)")
                 } catch (e: IOException) {
+                    failed = true
                     Log.e(TAG, "Send failed: ${e.message}")
                 } finally {
-                    closeSocket(socket)
+                    // Оставляем сокет открытым после answer, чтобы принять ongoing / отправить hangup
+                    if (failed || cmd == "decline" || cmd == "hangup") {
+                        closeSocket(socket)
+                    }
                 }
             }
         }
@@ -117,6 +126,11 @@ class CallReceiverService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (intent?.action == ACTION_HANGUP) {
+            val id = intent.getStringExtra(EXTRA_CALL_ID) ?: activeCallId.orEmpty()
+            sendAction("hangup", id)
+            cancelOngoingNotification()
+        }
         if (serverThread?.isAlive != true) {
             startServerLoop()
         }
@@ -160,6 +174,18 @@ class CallReceiverService : Service() {
                     CHANNEL_CALL,
                     "Incoming VoIP Calls",
                     NotificationManager.IMPORTANCE_HIGH
+                ).apply {
+                    setShowBadge(false)
+                    enableVibration(false)
+                }
+            )
+        }
+        if (nm.getNotificationChannel(CHANNEL_ONGOING) == null) {
+            nm.createNotificationChannel(
+                NotificationChannel(
+                    CHANNEL_ONGOING,
+                    "Active VoIP Calls",
+                    NotificationManager.IMPORTANCE_LOW
                 ).apply {
                     setShowBadge(false)
                     enableVibration(false)
@@ -263,6 +289,20 @@ class CallReceiverService : Service() {
                         wakeAndShowCall(id, app, caller)
                     }
 
+                    "ongoing" -> {
+                        val id = json.optString("id", handledCallId.orEmpty())
+                        val app = json.optString("app", "VoIP")
+                        val caller = json.optString("caller", "Active call")
+                        val canHangup = json.optBoolean("canHangup", true)
+                        handledCallId = id
+                        synchronized(socketLock) {
+                            activeSocket = socket
+                            activeCallId = id
+                        }
+                        dismissRingingOnly(id)
+                        showOngoingNotification(id, app, caller, canHangup)
+                    }
+
                     "end" -> {
                         val id = json.optString("id")
                         dismissCallUi(id)
@@ -338,11 +378,57 @@ class CallReceiverService : Service() {
         }
     }
 
+    private fun dismissRingingOnly(callId: String) {
+        getSystemService(NotificationManager::class.java)?.cancel(NOTIF_CALL_ID)
+        onCallEnded?.invoke(callId)
+    }
+
     private fun dismissCallUi(callId: String) {
         val current = activeCallId
         if (current == null || current == callId) {
             getSystemService(NotificationManager::class.java)?.cancel(NOTIF_CALL_ID)
+            cancelOngoingNotification()
         }
         onCallEnded?.invoke(callId)
+    }
+
+    private fun cancelOngoingNotification() {
+        getSystemService(NotificationManager::class.java)?.cancel(NOTIF_ONGOING_ID)
+    }
+
+    private fun showOngoingNotification(
+        callId: String,
+        app: String,
+        caller: String,
+        canHangup: Boolean
+    ) {
+        val nm = getSystemService(NotificationManager::class.java) ?: return
+        val builder = Notification.Builder(this, CHANNEL_ONGOING)
+            .setSmallIcon(android.R.drawable.stat_sys_phone_call)
+            .setContentTitle("$app — Active call")
+            .setContentText(caller)
+            .setCategory(Notification.CATEGORY_CALL)
+            .setOngoing(true)
+
+        if (canHangup) {
+            val hangupIntent = Intent(this, CallReceiverService::class.java).apply {
+                action = ACTION_HANGUP
+                putExtra(EXTRA_CALL_ID, callId)
+            }
+            val hangupPi = PendingIntent.getService(
+                this,
+                NOTIF_ONGOING_ID,
+                hangupIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+            builder.addAction(
+                Notification.Action.Builder(
+                    android.R.drawable.ic_menu_close_clear_cancel,
+                    "Hang up",
+                    hangupPi
+                ).build()
+            )
+        }
+        nm.notify(NOTIF_ONGOING_ID, builder.build())
     }
 }

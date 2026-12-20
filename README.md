@@ -1,4 +1,4 @@
-# VoipCallBridge (phone v1.4 / watch v1.2)
+# VoipCallBridge (phone v1.5 / watch v1.3)
 
 [English](#-english) • [Русский](#-русский)
 
@@ -7,43 +7,33 @@
 ## 🇬🇧 English
 
 Two lightweight, standalone Android modules with zero Google Play Services dependencies:
-- **`watch`** (`com.custom.voipbridge.watch`, `targetSdk 30`, **v1.2 / versionCode 3**) — RFCOMM server for round-screen smartwatches (**OPPO Watch X3 / OWW261, 466×466, ColorOS Watch / Android 11**). Wakes the display, vibrates continuously, and shows large **Decline / Answer** buttons.
-- **`phone`** (`com.custom.voipbridge.phone`, `targetSdk 34`, **v1.4 / versionCode 5**) — `NotificationListenerService` on the smartphone. Tracks incoming VoIP calls (**WhatsApp**, **Microsoft Teams**, **AyuGram / Telegram**, **Instagram**, **Messenger**, **Viber**), caches button `PendingIntent`s, and opens a Bluetooth RFCOMM channel to the watch for the duration of the call — including when the app is swiped away from recents.
+- **`watch`** (`com.custom.voipbridge.watch`, `targetSdk 30`, **v1.3 / versionCode 4**) — RFCOMM server for round-screen smartwatches (**OPPO Watch X3 / OWW261, 466×466, ColorOS Watch / Android 11**).
+- **`phone`** (`com.custom.voipbridge.phone`, `targetSdk 34`, **v1.5 / versionCode 6**) — `NotificationListenerService` on the smartphone (**WhatsApp**, **Microsoft Teams**, **AyuGram / Telegram**, **Instagram**, **Messenger**, **Viber**).
 
-> **Important:** On OWW261, third-party APKs work in full **Smart Mode** only (not in Power Save Mode). Voice audio after answering stays on the phone or a connected Bluetooth headset.
+### What's New in phone v1.5 / watch v1.3 (`VoipCallBridge_v7.zip`)
 
-### What's New in watch v1.2 (`VoipCallBridge_v6.zip`)
-
-- **Auto-minimize back to the watch face:** `IncomingCallActivity` now runs in its own isolated task (`android:taskAffinity=""`, `android:noHistory="true"`) and closes via `finishAndRemoveTask()` when pressing **Decline** / **Answer** (or when the call ends / times out), instead of returning to `MainActivity`.
-- **`phone` module is unchanged** (remains at **v1.4 / versionCode 5**) — reinstalling the phone APK is not required if you already have v1.4.
-
-### Build & Update in Android Studio
-
-1. Extract `VoipCallBridge_v6.zip` to a folder without Cyrillic characters in the path.
-2. Open **Android Studio → Open** and select the `VoipCallBridge` folder.
-3. Wait for Gradle sync to finish.
-4. Go to **Build → Build Bundle(s) / APK(s) → Build APK(s)**.
-5. Install **`watch/build/outputs/apk/debug/watch-debug.apk`** over the existing watch app.
+- **Auto-dismiss when answered on the phone:** The phone now polls `AudioManager.mode` (`600 ms`) during active calls and immediately sends `end` to the watch when audio enters `MODE_IN_COMMUNICATION` or `MODE_IN_CALL` (even via a short fallback RFCOMM connection if the original socket already closed).
+- **Hang up active calls from the watch:** When a call becomes ongoing (`callType == 2`), the watch closes the ringing screen and shows a quiet ongoing notification (`Active call`) with a **Hang up** button.
+- **Same-package call cleanup:** If `callType == 2` arrives with a new `sbn.key`, earlier ringing notifications from the same messenger are automatically cleared.
 
 ---
 
 ## 🇷🇺 Русский
 
-Два автономных Android-модуля без Google Play Services и лишних библиотек:
-- **`watch`** (`com.custom.voipbridge.watch`, `targetSdk 30`, **v1.2 / versionCode 3**) — лёгкий RFCOMM-сервер для круглых часов **OPPO Watch X3 (OWW261, 466×466, Android 11)**. Будит экран, вибрирует и показывает крупные кнопки **Отклонить / Ответить**.
-- **`phone`** (`com.custom.voipbridge.phone`, `targetSdk 34`, **v1.4 / versionCode 5**) — `NotificationListenerService` на смартфоне. Отслеживает входящие VoIP-вызовы (**WhatsApp**, **Microsoft Teams**, **AyuGram / Telegram**, **Instagram**, **Messenger**, **Viber**), хранит `PendingIntent` кнопок и открывает Bluetooth RFCOMM-канал на часы на время звонка — в том числе при смахнутом из недавних окне приложения.
+Два автономных Android-модуля без Google Play Services:
+- **`watch`** (`com.custom.voipbridge.watch`, `targetSdk 30`, **v1.3 / versionCode 4**) — лёгкий RFCOMM-сервер для круглых часов **OPPO Watch X3 (OWW261, 466×466, Android 11)**.
+- **`phone`** (`com.custom.voipbridge.phone`, `targetSdk 34`, **v1.5 / versionCode 6**) — `NotificationListenerService` на смартфоне (**WhatsApp**, **Microsoft Teams**, **AyuGram / Telegram**, **Instagram**, **Messenger**, **Viber**).
 
-> **Важно:** на OWW261 сторонние APK работают только в полном **Smart Mode** (не в Power Save Mode). Голос после нажатия «Ответить» идёт через телефон или подключённую гарнитуру.
+### Что обновлено в phone v1.5 / watch v1.3 (`VoipCallBridge_v7.zip`)
 
-### Что обновлено в watch v1.2 (`VoipCallBridge_v6.zip`)
+- **Автосброс при ответе на телефоне:** во время входящего вызова телефон проверяет `AudioManager.mode` (каждые `600 мс`) и сразу отправляет `end` на часы при переходе в `MODE_IN_COMMUNICATION` / `MODE_IN_CALL` (с резервным коротким RFCOMM-подключением, если старый сокет уже закрыт).
+- **Кнопка «Завершить» (Hang up) для активного разговора:** при переходе вызова в `callType == 2` на часах закрывается экран звонка и появляется тихое уведомление **Active call** с кнопкой **Hang up**.
+- **Очистка дублей того же мессенджера:** если `callType == 2` приходит с новым `sbn.key`, старые входящие уведомления этого же пакета закрываются автоматически.
 
-- **Автоматическое сворачивание на циферблат:** экран входящего вызова `IncomingCallActivity` вынесен в отдельную задачу (`android:taskAffinity=""`, `android:noHistory="true"`) и закрывается через `finishAndRemoveTask()` после нажатия **Отклонить** / **Ответить**, завершения вызова или таймаута — `MainActivity` больше не остаётся открытым поверх циферблата.
-- **Модуль `phone` не изменялся** (остаётся на **v1.4 / versionCode 5**) — переустанавливать APK на смартфоне не требуется.
+### Обновление в Android Studio
 
-### Сборка и обновление в Android Studio
-
-1. Распакуйте `VoipCallBridge_v6.zip` в папку без кириллицы в пути.
-2. Откройте **Android Studio → Open** и выберите папку `VoipCallBridge`.
-3. Дождитесь синхронизации Gradle.
-4. Нажмите **Build → Build Bundle(s) / APK(s) → Build APK(s)**.
-5. Установите **`watch/build/outputs/apk/debug/watch-debug.apk`** поверх текущей версии на часах (фоновые права и разрешения сохраняются).
+1. Распакуйте `VoipCallBridge_v7.zip` (либо скопируйте только 8 изменённых файлов в ваш Git-репозиторий).
+2. Выполните **Build → Build Bundle(s) / APK(s) → Build APK(s)**.
+3. Установите оба обновлённых APK поверх текущих:
+   - `phone/build/outputs/apk/debug/phone-debug.apk` (**v1.5**)
+   - `watch/build/outputs/apk/debug/watch-debug.apk` (**v1.3**)

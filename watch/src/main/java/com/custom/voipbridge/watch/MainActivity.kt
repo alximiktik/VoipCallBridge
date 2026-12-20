@@ -89,7 +89,7 @@ class MainActivity : Activity() {
     private fun refresh() {
         val overlay = if (Settings.canDrawOverlays(this)) "OK" else "NO (grant via ADB)"
         val srv = if (CallReceiverService.isRunning) "RUNNING" else "STOPPED"
-        tvStatus.text = "v1.2  Service: $srv\nOverlay: $overlay"
+        tvStatus.text = "v1.3  Service: $srv\nOverlay: $overlay"
     }
 
     private fun dp(value: Int): Int =

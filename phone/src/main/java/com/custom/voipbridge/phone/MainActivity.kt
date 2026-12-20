@@ -61,7 +61,7 @@ class MainActivity : Activity() {
         }
 
         val tvVersion = TextView(this).apply {
-            text = "VoIP Bridge Phone — Версия 1.4 (watch: 1.1)"
+            text = "VoIP Bridge Phone — Версия 1.5 (watch: 1.3)"
             textSize = 15f
             typeface = Typeface.DEFAULT_BOLD
             setPadding(0, 0, 0, 12)
