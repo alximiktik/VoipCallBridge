@@ -1,38 +1,46 @@
-# VoipCallBridge (v1.1) — Перехват VoIP-звонков (WhatsApp / Teams / AyuGram) с кнопками на часы
+# VoipCallBridge (phone v1.4 / watch v1.1) — Перехват VoIP-звонков на часы
 
 Два автономных Android-модуля без Google Play Services и лишних библиотек:
-- **`watch`** (`com.custom.voipbridge.watch`, `targetSdk 30`, v1.1) — лёгкий RFCOMM-сервер для круглых часов **OPPO Watch X3 (OWW261, 466×466, Android 11)**. Будит экран, вибрирует и показывает крупные кнопки **Отклонить / Ответить**.
-- **`phone`** (`com.custom.voipbridge.phone`, `targetSdk 34`, v1.1) — `NotificationListenerService` на смартфоне. Отслеживает входящие VoIP-вызовы (включая уведомления без `FLAG_ONGOING_EVENT`, как у AyuGram), хранит `PendingIntent` кнопок и открывает Bluetooth RFCOMM-канал на часы на время звонка.
+- **`watch`** (`com.custom.voipbridge.watch`, `targetSdk 30`, **v1.1 / versionCode 2**) — лёгкий RFCOMM-сервер для круглых часов **OPPO Watch X3 (OWW261, 466×466, Android 11)**. Будит экран, вибрирует и показывает крупные кнопки **Отклонить / Ответить**.
+- **`phone`** (`com.custom.voipbridge.phone`, `targetSdk 34`, **v1.4 / versionCode 5**) — `NotificationListenerService` на смартфоне. Отслеживает входящие VoIP-вызовы (**WhatsApp**, **Teams**, **AyuGram / Telegram**, **Instagram**, **Messenger**, **Viber**), хранит `PendingIntent` кнопок и открывает Bluetooth RFCOMM-канал на часы на время звонка — в том числе при смахнутом из недавних окне приложения.
 
-> **Важно:** на OWW261 сторонние APK работают только в полном Smart Mode (не в Power Save Mode). Голос после нажатия «Ответить» идёт через телефон или подключённую гарнитуру.
+> **Важно:** на OWW261 сторонние APK работают только в полном **Smart Mode** (не в Power Save Mode). Голос после нажатия «Ответить» идёт через телефон или подключённую гарнитуру. Модуль `watch` не изменялся и остаётся на версии **1.1** — переустанавливать APK на часах не требуется.
 
 ---
 
-## Что обновлено в v1.1 (`VoipCallBridge_v2.zip`)
+## Что обновлено в phone v1.4 (`VoipCallBridge_v5.zip`)
 
-- **Исправлен перехват AyuGram / Telegram:** убрано жёсткое требование `FLAG_ONGOING_EVENT` (AyuGram присылает входящий звонок только с `flags=HIGH_PRIORITY`, `CallStyle`, `callType=1`).
-- **Явная фильтрация пропущенных и групповых уведомлений:** `category="missed_call"` и `FLAG_GROUP_SUMMARY` отсекаются и корректно закрывают экран звонка на часах.
-- **Диагностика в самом приложении:** отображается статус слушателя (`Слушатель: OK / НЕТ`) и состояние Bluetooth (`BT: ВКЛ / ВЫКЛ / НЕТ ПРАВ`), добавлено логирование `onListenerConnected()` / `onListenerDisconnected()`, автообновление при переключении Bluetooth и лог `SKIP ...` для нестандартных звонковых уведомлений.
-- **Повышена надёжность RFCOMM и UI:** проверка активности вызова сразу после `connect()` (чтобы не будить часы, если звонок уже сбросили), авто-rebind `NotificationListenerService` при обрыве, кнопка очистки лога, защита от сброса уведомления нового вызова на часах и синхронизация запуска серверного потока.
+- **Универсальный `TrampolineActivity` для всех мессенджеров** (исправляет `(BAL_BLOCK) result code=3` после смахивания приложения из недавних):
+  - любой `PendingIntent` с `isActivity == true` (**AyuGram**, **Telegram**, **WhatsApp**, **Teams**, **Instagram**, **Messenger**, **Viber**) запускается через прозрачный `TrampolineActivity`, а не напрямую из фонового `NotificationListenerService`;
+  - `pi.send()` вызывается после `onResume()` + `decorView.post`, когда окно считается видимым, а трамплин закрывается через `850 мс` (`finishAndRemoveTask()`);
+  - у `TrampolineActivity` отдельная задача (`taskAffinity=""`, `launchMode="singleInstance"`, `excludeFromRecents="true"`, `noHistory="true"`), поэтому смахивание `MainActivity` на него не влияет;
+  - интенты типа `broadcast` и `service` (обычно `DECLINE`) отправляются напрямую с `options = null`.
+- **Резервный запуск из фона:** если `TrampolineActivity` не доходит до `onResume()` за `500 мс` или его старт блокируется, срабатывает фолбэк через временное невидимое окно `1×1` (`TYPE_APPLICATION_OVERLAY`, при `Overlay: OK`) с защитой `AtomicBoolean` от двойной отправки.
+- **Свежие `PendingIntent` и диагностика в приложении:**
+  - повторный поиск актуальных `PendingIntent` из `activeNotifications` работает для всех мессенджеров (сначала по `sbn.key`, затем по пакету);
+  - при отсутствии `PI` выводятся детали уведомления (`id`, `cat`, `ct`, `sum`, заголовки кнопок и флаг `pi=true/false`);
+  - вместо общей строки `Действие выполнено` логируются `Trampoline запущен`, `pi.send OK`, `onSendFinished (...): code=...` и проверка `+1.5s` с текущим `AudioManager.mode` (`IN_COMM`, `IN_CALL`, `RINGTONE`, `NORMAL`);
+  - добавлены статус `Overlay: OK / НЕТ`, кнопка **«4. Поверх других приложений (для фона)»**, **«Копировать лог»** и **«Очистить лог»**.
+- **Защита от дубликатов и стабильность в фоне:** повторные обновления того же уведомления после нажатия `ANSWER` / `DECLINE` игнорируются `8 с` (не мешает быстрому перезвону в Telegram/AyuGram); `onTaskRemoved()` не останавливает службу; учтены `RECEIVER_EXPORTED` для Android 13+ и фильтрация `"missed_call"` / пустых `FLAG_GROUP_SUMMARY`.
 
 ---
 
 ## 1. Сборка и обновление в Android Studio
 
-1. Распакуйте `VoipCallBridge_v2.zip` в любую папку (желательно без кириллицы в пути).
+1. Распакуйте `VoipCallBridge_v5.zip` в любую папку (желательно без кириллицы в пути).
 2. Откройте **Android Studio → Open** и выберите папку `VoipCallBridge`.
 3. Дождитесь синхронизации Gradle.
 4. Нажмите **Build → Build Bundle(s) / APK(s) → Build APK(s)**.
 5. Готовые APK появятся по путям:
    - `phone/build/outputs/apk/debug/phone-debug.apk`
    - `watch/build/outputs/apk/debug/watch-debug.apk`
-6. Установите оба APK поверх текущих версий (пакеты `applicationId` не менялись, разрешения и настройки сохранятся).
+6. Установите **только `phone-debug.apk`** поверх текущей версии (пакет `applicationId` не менялся, настройки и разрешения сохранятся). Обновлять `watch-debug.apk` на часах нужно только при чистой установке.
 
 ---
 
 ## 2. Настройка на часах (`OWW261`, при первой установке)
 
-Если разрешения уже выданы ранее, достаточно просто обновить `watch-debug.apk`. Для чистой установки выполните в консоли часов (`adb shell`):
+Если разрешения уже выданы ранее, этот шаг можно пропустить. Для чистой установки выполните в консоли часов (`adb shell`):
 
 ```sh
 dumpsys deviceidle whitelist +com.custom.voipbridge.watch
@@ -40,15 +48,3 @@ cmd appops set com.custom.voipbridge.watch RUN_IN_BACKGROUND allow
 cmd appops set com.custom.voipbridge.watch RUN_ANY_IN_BACKGROUND allow
 cmd appops set com.custom.voipbridge.watch SYSTEM_ALERT_WINDOW allow
 am start-foreground-service -n com.custom.voipbridge.watch/.CallReceiverService
-```
-
----
-
-## 3. Проверка на смартфоне
-
-1. Откройте **VoIP Bridge Phone** — вверху должно быть: `Уведомления: OK | Слушатель: OK | BT: ВКЛ | Батарея: OK` и `Версия 1.1`.
-2. Если `Слушатель: НЕТ`, нажмите **1. Доступ к уведомлениям**, выключите и снова включите тумблер **VoIP Call Bridge**.
-3. Проверьте, что в списке выбраны ваши часы, и нажмите **«Тест звонка на часы»**.
-4. Сделайте реальный звонок в **AyuGram**, **WhatsApp** и **Teams**:
-   - Если какой-то мессенджер не распознаётся, в логе появится `Звонок из неизвестного пакета: ...` или `SKIP ...` — пришлите эту строку.
-   - Если нажатие `ANSWER` доходит в лог, но окно звонка не поднимается на Android 14+, пришлите текст строки `Ошибка PendingIntent: ...`.
