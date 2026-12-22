@@ -15,9 +15,11 @@ import android.os.PowerManager
 import android.provider.Settings
 import android.util.Log
 import org.json.JSONObject
-import java.io.BufferedReader
+import java.io.ByteArrayOutputStream
+import java.io.FileOutputStream
 import java.io.IOException
-import java.io.InputStreamReader
+import java.io.InputStream
+import java.security.MessageDigest
 import java.util.UUID
 import java.util.concurrent.Executors
 
@@ -263,9 +265,8 @@ class CallReceiverService : Service() {
     private fun handleClient(socket: BluetoothSocket) {
         var handledCallId: String? = null
         try {
-            val reader = BufferedReader(InputStreamReader(socket.inputStream, Charsets.UTF_8))
             while (isRunning) {
-                val line = reader.readLine() ?: break
+                val line = readUtf8Line(socket.inputStream) ?: break
                 if (line.isBlank()) continue
                 Log.d(TAG, "Recv <- $line")
                 val json = JSONObject(line)
@@ -314,6 +315,22 @@ class CallReceiverService : Service() {
                         socket.outputStream.write(pong.toByteArray(Charsets.UTF_8))
                         socket.outputStream.flush()
                     }
+
+                    "version" -> {
+                        val resp = JSONObject()
+                            .put("cmd", "version")
+                            .put("versionCode", WatchUpdater.getInstalledVersionCode(this))
+                            .put("versionName", WatchUpdater.getInstalledVersionName(this))
+                            .toString() + "\n"
+                        socket.outputStream.write(resp.toByteArray(Charsets.UTF_8))
+                        socket.outputStream.flush()
+                        break
+                    }
+
+                    "ota_begin" -> {
+                        handleOtaReceive(socket, json)
+                        break
+                    }
                 }
             }
         } catch (e: Exception) {
@@ -324,6 +341,96 @@ class CallReceiverService : Service() {
             if (wasActive && handledCallId != null) {
                 dismissCallUi(handledCallId)
             }
+        }
+    }
+
+    private fun readUtf8Line(input: InputStream): String? {
+        val buf = ByteArrayOutputStream(128)
+        while (true) {
+            val b = input.read()
+            if (b == -1) {
+                return if (buf.size() == 0) null else String(buf.toByteArray(), Charsets.UTF_8)
+            }
+            if (b == '\n'.code) {
+                return String(buf.toByteArray(), Charsets.UTF_8)
+            }
+            if (b != '\r'.code) {
+                buf.write(b)
+                if (buf.size() > 65_536) {
+                    throw IOException("Line too long")
+                }
+            }
+        }
+    }
+
+    private fun handleOtaReceive(socket: BluetoothSocket, header: JSONObject) {
+        val size = header.optLong("size", -1L)
+        val expectedSha = header.optString("sha256").trim()
+        val versionLabel = header.optString("version", "?")
+
+        if (size < 10_240L || size > 60L * 1024L * 1024L) {
+            val err = JSONObject().put("cmd", "ota_err").put("msg", "Invalid APK size").toString() + "\n"
+            socket.outputStream.write(err.toByteArray(Charsets.UTF_8))
+            socket.outputStream.flush()
+            return
+        }
+
+        val pm = getSystemService(PowerManager::class.java)
+        val wl = pm?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "$TAG:ota")
+        wl?.acquire(180_000L)
+        val outFile = WatchUpdater.getUpdateFile(this)
+        try {
+            val ready = JSONObject().put("cmd", "ota_ready").toString() + "\n"
+            socket.outputStream.write(ready.toByteArray(Charsets.UTF_8))
+            socket.outputStream.flush()
+            WatchUpdater.reportStatus("Receiving v$versionLabel...")
+
+            val digest = MessageDigest.getInstance("SHA-256")
+            val buf = ByteArray(8192)
+            var remaining = size
+            FileOutputStream(outFile).use { fos ->
+                while (remaining > 0L) {
+                    val toRead = if (remaining < buf.size.toLong()) remaining.toInt() else buf.size
+                    val read = socket.inputStream.read(buf, 0, toRead)
+                    if (read == -1) {
+                        throw IOException("Incomplete OTA stream")
+                    }
+                    digest.update(buf, 0, read)
+                    fos.write(buf, 0, read)
+                    remaining -= read
+                }
+                fos.flush()
+            }
+
+            val actualSha = digest.digest().joinToString("") { "%02x".format(it) }
+            if (expectedSha.isNotEmpty() && !actualSha.equals(expectedSha, ignoreCase = true)) {
+                outFile.delete()
+                val err = JSONObject().put("cmd", "ota_err").put("msg", "SHA-256 mismatch").toString() + "\n"
+                socket.outputStream.write(err.toByteArray(Charsets.UTF_8))
+                socket.outputStream.flush()
+                WatchUpdater.reportStatus("OTA checksum mismatch")
+                return
+            }
+
+            val ok = JSONObject().put("cmd", "ota_ok").toString() + "\n"
+            socket.outputStream.write(ok.toByteArray(Charsets.UTF_8))
+            socket.outputStream.flush()
+            WatchUpdater.installReceivedApk(this, outFile, versionLabel)
+        } catch (e: Exception) {
+            outFile.delete()
+            Log.e(TAG, "OTA receive error: ${e.message}")
+            try {
+                val err = JSONObject()
+                    .put("cmd", "ota_err")
+                    .put("msg", e.message ?: e.javaClass.simpleName)
+                    .toString() + "\n"
+                socket.outputStream.write(err.toByteArray(Charsets.UTF_8))
+                socket.outputStream.flush()
+            } catch (_: Exception) {
+            }
+            WatchUpdater.reportStatus("OTA error")
+        } finally {
+            if (wl?.isHeld == true) wl.release()
         }
     }
 

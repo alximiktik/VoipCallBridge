@@ -5,6 +5,7 @@ import android.app.PendingIntent
 import android.app.Person
 import android.content.ComponentName
 import android.content.Intent
+import android.media.AudioManager
 import android.os.Build
 import android.os.Bundle
 import android.os.Parcelable
@@ -145,6 +146,7 @@ class VoipListenerService : NotificationListenerService() {
         instance = this
         CallBridgeManager.isListenerConnected = true
         CallBridgeManager.log("Слушатель уведомлений подключён")
+        UpdateManager.scheduleBackgroundCheck(this)
     }
 
     override fun onListenerDisconnected() {
@@ -206,16 +208,33 @@ class VoipListenerService : NotificationListenerService() {
             return
         }
 
+        val audioMode = try {
+            getSystemService(AudioManager::class.java)?.mode
+        } catch (_: Exception) {
+            null
+        }
+        val isAudioInCall = audioMode == AudioManager.MODE_IN_COMMUNICATION ||
+            audioMode == AudioManager.MODE_IN_CALL
+        val audioModeLabel = when (audioMode) {
+            AudioManager.MODE_IN_COMMUNICATION -> "IN_COMM"
+            AudioManager.MODE_IN_CALL -> "IN_CALL"
+            AudioManager.MODE_RINGTONE -> "RINGTONE"
+            AudioManager.MODE_NORMAL -> "NORMAL"
+            null -> "?"
+            else -> "OTHER($audioMode)"
+        }
+
         val isIncoming = when {
-            callType == 1 -> true
-            callType != -1 -> false // 2 = ongoing, 3 = screening
-            answerPi != null -> true
-            isOngoing -> (n.actions?.size ?: 0) >= 2
+            callType == 1 && !isAudioInCall -> true
+            callType != -1 -> false // 2 = ongoing, 3 = screening, or stale callType=1 in call
+            answerPi != null && !isAudioInCall -> true
+            isAudioInCall -> false
+            isOngoing && declinePi == null -> (n.actions?.size ?: 0) >= 2
             else -> false
         }
 
         if (!isIncoming) {
-            if (callType == 2) {
+            if (callType == 2 || (isOngoing && isAudioInCall)) {
                 val caller = extractCaller(extras)
                 CallBridgeManager.handleOngoingCall(
                     context = applicationContext,
@@ -230,7 +249,7 @@ class VoipListenerService : NotificationListenerService() {
             } else {
                 CallBridgeManager.log(
                     "SKIP $appLabel: callType=$callType ongoing=$isOngoing sum=$isGroupSummary " +
-                        "actions=${n.actions?.size ?: 0} ans=${answerPi != null} " +
+                        "audio=$audioModeLabel actions=${n.actions?.size ?: 0} ans=${answerPi != null} " +
                         "dec=${declinePi != null} cat=${n.category ?: "null"}"
                 )
             }

@@ -40,11 +40,12 @@ object CallBridgeManager {
 
     private const val ACTION_DEBOUNCE_MS = 8_000L
     private const val RING_DEBOUNCE_MS = 25_000L
+    private const val SKIP_LOG_DEBOUNCE_MS = 10_000L
     private const val TRAMPOLINE_TIMEOUT_MS = 500L
     private const val MAX_LOG_LINES = 60
 
     data class ActiveCall(
-        val sbnKey: String,
+        @Volatile var sbnKey: String,
         val pkgName: String,
         val callId: String,
         val appLabel: String,
@@ -53,7 +54,9 @@ object CallBridgeManager {
         @Volatile var declineIntent: PendingIntent?,
         @Volatile var hangupIntent: PendingIntent? = null,
         @Volatile var isOngoing: Boolean = false,
+        @Volatile var ongoingSent: Boolean = false,
         @Volatile var audioActiveSeen: Boolean = false,
+        @Volatile var normalModeCount: Int = 0,
         @Volatile var lastNotifiedAt: Long = 0L,
         @Volatile var actionSentAt: Long = 0L,
         @Volatile var ended: Boolean = false,
@@ -71,6 +74,7 @@ object CallBridgeManager {
     private val callsByKey = ConcurrentHashMap<String, ActiveCall>()
     private val callsById = ConcurrentHashMap<String, ActiveCall>()
     private val pendingActions = ConcurrentHashMap<String, PendingActionRequest>()
+    private val lastSkipLogByPkg = ConcurrentHashMap<String, Long>()
 
     private val connectExecutor = Executors.newSingleThreadExecutor()
     private val writeExecutor = Executors.newSingleThreadExecutor()
@@ -86,19 +90,19 @@ object CallBridgeManager {
     @Volatile
     var isListenerConnected: Boolean = false
 
-    @Volatile
-    private var audioWatchRunning: Boolean = false
+    private val audioWatchRunning = AtomicBoolean(false)
 
     @Volatile
     private var audioWatchCtx: Context? = null
 
     private const val AUDIO_POLL_MS = 600L
+    private const val NORMAL_END_CONFIRM_POLLS = 2
 
     private val audioWatchRunnable = object : Runnable {
         override fun run() {
             val ctx = audioWatchCtx
             if (ctx == null || callsById.isEmpty()) {
-                audioWatchRunning = false
+                audioWatchRunning.set(false)
                 return
             }
             val mode = audioModeName(ctx)
@@ -108,6 +112,7 @@ object CallBridgeManager {
                 if (call.isTest || call.ended) continue
                 if (isAudioInCall) {
                     call.audioActiveSeen = true
+                    call.normalModeCount = 0
                     if (!call.isOngoing) {
                         // Вызов принят (на телефоне или часах) — сразу закрываем экран звонка на часах
                         call.isOngoing = true
@@ -124,24 +129,28 @@ object CallBridgeManager {
                         )
                     }
                 } else if (call.audioActiveSeen && mode == "NORMAL") {
-                    // Разговор завершился по аудиорежиму
-                    log("AUDIO NORMAL -> END: ${call.appLabel}")
-                    endCallByKey(call.sbnKey)
+                    call.normalModeCount += 1
+                    if (call.normalModeCount >= NORMAL_END_CONFIRM_POLLS) {
+                        // Разговор завершился по аудиорежиму (подтверждено 2 опросами подряд)
+                        log("AUDIO NORMAL -> END: ${call.appLabel}")
+                        endCallByKey(call.sbnKey)
+                    }
+                } else {
+                    call.normalModeCount = 0
                 }
             }
 
             if (callsById.isNotEmpty()) {
                 mainHandler.postDelayed(this, AUDIO_POLL_MS)
             } else {
-                audioWatchRunning = false
+                audioWatchRunning.set(false)
             }
         }
     }
 
     private fun ensureAudioWatch(appCtx: Context) {
         audioWatchCtx = appCtx.applicationContext
-        if (audioWatchRunning) return
-        audioWatchRunning = true
+        if (!audioWatchRunning.compareAndSet(false, true)) return
         mainHandler.postDelayed(audioWatchRunnable, AUDIO_POLL_MS)
     }
 
@@ -163,6 +172,8 @@ object CallBridgeManager {
     }
 
     fun getLogs(): String = synchronized(logLines) { logLines.joinToString("\n") }
+
+    fun hasActiveCall(): Boolean = callsById.isNotEmpty()
 
     fun clearLogs() {
         synchronized(logLines) { logLines.clear() }
@@ -220,6 +231,15 @@ object CallBridgeManager {
         }
     }
 
+    private fun logSkipRingThrottled(pkgName: String, msg: String) {
+        val now = System.currentTimeMillis()
+        val prev = lastSkipLogByPkg[pkgName] ?: 0L
+        if (now - prev >= SKIP_LOG_DEBOUNCE_MS) {
+            lastSkipLogByPkg[pkgName] = now
+            log(msg)
+        }
+    }
+
     fun handleIncomingCall(
         context: Context,
         sbnKey: String,
@@ -231,13 +251,29 @@ object CallBridgeManager {
         isTest: Boolean = false
     ) {
         val now = System.currentTimeMillis()
+        val audioMode = audioModeName(context)
+        val isAudioInCall = audioMode == "IN_COMM" || audioMode == "IN_CALL"
+        val hasOngoingSamePkg = !isTest && callsById.values.any {
+            !it.isTest && !it.ended && (it.isOngoing || it.audioActiveSeen) && it.pkgName == pkgName
+        }
+
         val existing = callsByKey[sbnKey]
         if (existing != null) {
-            if (answerPi != null) existing.answerIntent = answerPi
-            if (declinePi != null) existing.declineIntent = declinePi
+            if (!existing.isOngoing) {
+                if (answerPi != null) existing.answerIntent = answerPi
+                if (declinePi != null) existing.declineIntent = declinePi
+            } else if (existing.hangupIntent == null && declinePi != null) {
+                existing.hangupIntent = declinePi
+            }
+            // Не отправляем повторный RING, если вызов уже принят или идёт разговор
+            if (!isTest && (existing.isOngoing || existing.audioActiveSeen || isAudioInCall)) {
+                logSkipRingThrottled(pkgName, "SKIP RING(upd, in call, mode=$audioMode): $appLabel")
+                return
+            }
             val debounce = if (existing.actionSentAt > 0L) ACTION_DEBOUNCE_MS else RING_DEBOUNCE_MS
             val lastRef = if (existing.actionSentAt > 0L) existing.actionSentAt else existing.lastNotifiedAt
             if (now - lastRef < debounce) return
+            if (!isTest && answerPi == null) return
 
             // Повторный звонок на том же sbnKey после таймаута
             existing.actionSentAt = 0L
@@ -248,6 +284,12 @@ object CallBridgeManager {
                     "(ans=${describePiShort(existing.answerIntent)}, dec=${describePiShort(existing.declineIntent)})"
             )
             connectAndRing(context.applicationContext, existing)
+            return
+        }
+
+        // Не поднимаем новый RING для того же пакета, пока уже идёт принятый разговор
+        if (!isTest && (hasOngoingSamePkg || (isAudioInCall && answerPi == null))) {
+            logSkipRingThrottled(pkgName, "SKIP RING (in call, mode=$audioMode, pkgOngoing=$hasOngoingSamePkg): $appLabel")
             return
         }
 
@@ -288,8 +330,11 @@ object CallBridgeManager {
         }
         val target = matching.firstOrNull { it.sbnKey == sbnKey } ?: matching.firstOrNull()
         if (target != null) {
+            val hadOngoingSent = target.ongoingSent
+            val hadHangup = target.hangupIntent != null
             target.isOngoing = true
             if (hangupPi != null) target.hangupIntent = hangupPi
+            val hasHangup = target.hangupIntent != null
             // Закрываем возможные дубли того же пакета с другим sbnKey
             for (other in matching) {
                 if (other.callId != target.callId) {
@@ -298,18 +343,22 @@ object CallBridgeManager {
             }
             if (target.sbnKey != sbnKey) {
                 callsByKey.remove(target.sbnKey)
+                target.sbnKey = sbnKey
                 callsByKey[sbnKey] = target
             }
-            log("ONGOING: $appLabel (hangup=${describePiShort(target.hangupIntent)})")
             ensureAudioWatch(appCtx)
-            val payload = JSONObject()
-                .put("cmd", "ongoing")
-                .put("id", target.callId)
-                .put("app", appLabel)
-                .put("caller", caller)
-                .put("canHangup", target.hangupIntent != null)
-                .toString() + "\n"
-            sendCmdToWatch(appCtx, target.callId, payload, closeAfter = false, allowFallback = true)
+            if (!hadOngoingSent || (!hadHangup && hasHangup)) {
+                target.ongoingSent = true
+                log("ONGOING: $appLabel (hangup=${describePiShort(target.hangupIntent)})")
+                val payload = JSONObject()
+                    .put("cmd", "ongoing")
+                    .put("id", target.callId)
+                    .put("app", appLabel)
+                    .put("caller", caller)
+                    .put("canHangup", hasHangup)
+                    .toString() + "\n"
+                sendCmdToWatch(appCtx, target.callId, payload, closeAfter = false, allowFallback = true)
+            }
             return
         }
 
@@ -325,6 +374,7 @@ object CallBridgeManager {
             declineIntent = null,
             hangupIntent = hangupPi,
             isOngoing = true,
+            ongoingSent = true,
             lastNotifiedAt = System.currentTimeMillis()
         )
         callsByKey[sbnKey] = call
@@ -393,6 +443,12 @@ object CallBridgeManager {
                 for ((attempt, delay) in delays.withIndex()) {
                     if (delay > 0) Thread.sleep(delay)
                     if (!callsById.containsKey(call.callId)) return@execute
+                    if (!call.isTest && (call.isOngoing || call.audioActiveSeen ||
+                            audioModeName(appCtx) in setOf("IN_COMM", "IN_CALL"))
+                    ) {
+                        log("Отмена RING до подключения (уже в разговоре): ${call.appLabel}")
+                        return@execute
+                    }
                     var candidate: BluetoothSocket? = null
                     try {
                         candidate = device.createRfcommSocketToServiceRecord(SERVICE_UUID)
@@ -415,6 +471,14 @@ object CallBridgeManager {
                 }
 
                 if (!callsById.containsKey(call.callId)) {
+                    closeSocket(socket)
+                    return@execute
+                }
+
+                if (!call.isTest && (call.isOngoing || call.audioActiveSeen ||
+                        audioModeName(appCtx) in setOf("IN_COMM", "IN_CALL"))
+                ) {
+                    log("Отмена RING перед отправкой (уже в разговоре): ${call.appLabel}")
                     closeSocket(socket)
                     return@execute
                 }

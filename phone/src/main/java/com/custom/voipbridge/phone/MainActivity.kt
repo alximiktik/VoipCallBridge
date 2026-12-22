@@ -3,6 +3,7 @@ package com.custom.voipbridge.phone
 import android.Manifest
 import android.annotation.SuppressLint
 import android.app.Activity
+import android.app.AlertDialog
 import android.bluetooth.BluetoothAdapter
 import android.bluetooth.BluetoothDevice
 import android.bluetooth.BluetoothManager
@@ -34,6 +35,8 @@ import android.widget.Toast
 class MainActivity : Activity() {
 
     private lateinit var tvStatus: TextView
+    private lateinit var btnPostNotif: Button
+    private lateinit var tvUpdateStatus: TextView
     private lateinit var tvLogs: TextView
     private lateinit var spinner: Spinner
     private var bondedList: List<BluetoothDevice> = emptyList()
@@ -41,6 +44,10 @@ class MainActivity : Activity() {
 
     private val logListener: (String) -> Unit = { text ->
         runOnUiThread { tvLogs.text = text }
+    }
+
+    private val updateStatusListener: (String) -> Unit = { text ->
+        runOnUiThread { tvUpdateStatus.text = text }
     }
 
     private val btReceiver = object : BroadcastReceiver() {
@@ -61,7 +68,7 @@ class MainActivity : Activity() {
         }
 
         val tvVersion = TextView(this).apply {
-            text = "VoIP Bridge Phone — Версия 1.5 (watch: 1.3)"
+            text = "VoIP Bridge Phone — Версия 1.8 (watch: 1.4)"
             textSize = 15f
             typeface = Typeface.DEFAULT_BOLD
             setPadding(0, 0, 0, 12)
@@ -114,6 +121,31 @@ class MainActivity : Activity() {
                     )
                 )
             }
+        }
+
+        btnPostNotif = Button(this).apply {
+            text = "5. Уведомления об обновлениях"
+            isAllCaps = false
+            visibility = View.GONE
+            setOnClickListener {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 102)
+                }
+            }
+        }
+
+        val btnCheckUpdate = Button(this).apply {
+            text = "Проверить обновления (GitHub)"
+            isAllCaps = false
+            setOnClickListener {
+                startUpdateCheck(silent = false)
+            }
+        }
+
+        tvUpdateStatus = TextView(this).apply {
+            textSize = 12f
+            setPadding(4, 4, 4, 8)
+            text = ""
         }
 
         val tvSelect = TextView(this).apply {
@@ -205,6 +237,9 @@ class MainActivity : Activity() {
         root.addView(btnBt)
         root.addView(btnBattery)
         root.addView(btnOverlay)
+        root.addView(btnPostNotif)
+        root.addView(btnCheckUpdate)
+        root.addView(tvUpdateStatus)
         root.addView(tvSelect)
         root.addView(spinner)
         root.addView(btnTest)
@@ -215,7 +250,98 @@ class MainActivity : Activity() {
         setContentView(scroll)
 
         CallBridgeManager.onLogUpdated = logListener
+        UpdateManager.onStatusChanged = updateStatusListener
         tvLogs.text = CallBridgeManager.getLogs()
+
+        UpdateManager.scheduleBackgroundCheck(this)
+        if (intent?.getBooleanExtra(UpdateManager.EXTRA_OPEN_UPDATES, false) == true) {
+            startUpdateCheck(silent = false)
+        } else if (UpdateManager.shouldAutoCheck(this)) {
+            startUpdateCheck(silent = true)
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        if (intent.getBooleanExtra(UpdateManager.EXTRA_OPEN_UPDATES, false)) {
+            startUpdateCheck(silent = false)
+        }
+    }
+
+    private fun startUpdateCheck(silent: Boolean) {
+        UpdateManager.checkForUpdates(this, silent = silent) { res ->
+            if (isFinishing || isDestroyed) return@checkForUpdates
+            if (res.error != null) {
+                if (!silent) {
+                    Toast.makeText(this, "Ошибка проверки: ${res.error}", Toast.LENGTH_LONG).show()
+                }
+                return@checkForUpdates
+            }
+
+            val showDialog = if (silent) {
+                res.hasPhoneUpdate || (res.watchLocalCode != null && res.hasWatchUpdate)
+            } else {
+                true
+            }
+            if (!showDialog) return@checkForUpdates
+
+            val msg = buildString {
+                val pRemote = res.phoneRemote
+                append("Телефон: v${res.phoneLocalName} (код ${res.phoneLocalCode})\n")
+                if (pRemote != null) {
+                    if (res.hasPhoneUpdate) {
+                        append("  → Доступна v${pRemote.versionName}")
+                        if (pRemote.notes.isNotEmpty()) append(": ${pRemote.notes}")
+                        append("\n")
+                    } else {
+                        append("  → Актуальная версия (GitHub: v${pRemote.versionName})\n")
+                    }
+                }
+                val wRemote = res.watchRemote
+                if (wRemote != null) {
+                    val localLabel = when {
+                        res.watchLocalName != null && res.watchQueriedLive ->
+                            "v${res.watchLocalName} (код ${res.watchLocalCode})"
+                        res.watchLocalName != null ->
+                            "v${res.watchLocalName} (кэш, часы не в сети)"
+                        else -> "не опрошены"
+                    }
+                    append("\nЧасы: $localLabel\n")
+                    if (res.watchLocalCode != null && !res.hasWatchUpdate) {
+                        append("  → Актуальная версия (GitHub: v${wRemote.versionName})")
+                    } else {
+                        append("  → Доступна v${wRemote.versionName} (передача по BT)")
+                        if (wRemote.notes.isNotEmpty()) append(": ${wRemote.notes}")
+                    }
+                }
+            }
+
+            val builder = AlertDialog.Builder(this)
+                .setTitle(
+                    if (res.hasPhoneUpdate || res.hasWatchUpdate) "Обновления на GitHub"
+                    else "Проверка обновлений"
+                )
+                .setMessage(msg.trim())
+                .setNegativeButton("Закрыть", null)
+
+            if (res.hasPhoneUpdate && res.phoneRemote != null) {
+                builder.setPositiveButton("Обновить телефон") { _, _ ->
+                    UpdateManager.downloadAndInstallPhone(this, res.phoneRemote)
+                }
+            }
+            if (res.watchRemote != null && (res.hasWatchUpdate || !silent)) {
+                val wBtnText = if (res.hasWatchUpdate && res.watchLocalCode != null) {
+                    "Обновить часы (BT)"
+                } else {
+                    "Отправить APK на часы"
+                }
+                builder.setNeutralButton(wBtnText) { _, _ ->
+                    UpdateManager.downloadAndPushWatch(this, res.watchRemote)
+                }
+            }
+            builder.show()
+        }
     }
 
     override fun onStart() {
@@ -255,6 +381,9 @@ class MainActivity : Activity() {
         if (CallBridgeManager.onLogUpdated === logListener) {
             CallBridgeManager.onLogUpdated = null
         }
+        if (UpdateManager.onStatusChanged === updateStatusListener) {
+            UpdateManager.onStatusChanged = null
+        }
         super.onDestroy()
     }
 
@@ -289,13 +418,23 @@ class MainActivity : Activity() {
         val pm = getSystemService(PowerManager::class.java)
         val batteryOk = pm?.isIgnoringBatteryOptimizations(packageName) == true
         val overlayOk = Settings.canDrawOverlays(this)
+        val postNotifOk = UpdateManager.canPostNotifications(this)
         val listenerText = if (CallBridgeManager.isListenerConnected) "OK" else "ОЖИДАНИЕ"
+
+        btnPostNotif.visibility = if (
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && !postNotifOk
+        ) {
+            View.VISIBLE
+        } else {
+            View.GONE
+        }
 
         tvStatus.text = "Уведомления: ${if (notifEnabled) "OK" else "НЕТ"}  |  " +
             "Слушатель: $listenerText  |  " +
             "BT: $btStatus\n" +
             "Батарея: ${if (batteryOk) "OK" else "ограничена"}  |  " +
-            "Overlay: ${if (overlayOk) "OK" else "НЕТ"}"
+            "Overlay: ${if (overlayOk) "OK" else "НЕТ"}  |  " +
+            "Апдейты: ${if (postNotifOk) "OK" else "НЕТ прав"}"
 
         ignoreSpinnerSelection = true
         if (!btGranted) {
