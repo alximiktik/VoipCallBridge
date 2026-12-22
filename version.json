@@ -1,0 +1,16 @@
+{
+  "phone": {
+    "versionCode": 9,
+    "versionName": "1.8",
+    "url": "https://github.com/alximiktik/VoipCallBridge/releases/latest/download/phone-debug.apk",
+    "sha256": "",
+    "notes": "Фоновая проверка обновлений каждые 12ч с уведомлением, загрузка и установка APK через GitHub"
+  },
+  "watch": {
+    "versionCode": 5,
+    "versionName": "1.4",
+    "url": "https://github.com/alximiktik/VoipCallBridge/releases/latest/download/watch-debug.apk",
+    "sha256": "",
+    "notes": "Обновление по Wi-Fi с GitHub, приём APK по Bluetooth OTA и установка через PackageInstaller"
+  }
+}
